@@ -4,12 +4,17 @@
 
 ### Changed
 
+- **提交链路接入自拟思考题**（`src/core/teaching/AssignmentManager.ts`、`src/hosts/vscode/ThinkingQuestionsPanelProvider.ts`、`SubmissionPackager.ts`）：面板确认回调扩成 `(answers, customQuestions)`，扩展侧先 `normalizeCustomQuestions()` 归一化（超限/格式错误时只回错误、**不关闭面板**，保住学生已写内容），校验通过后拼进提交包 `meta.custom_questions`；`confirmSubmission()` 成功后回执追加「｜自拟思考题 N 道」，空数组不写 `custom_questions`（服务端据此区分旧客户端）。
 - **思考题 v2：以实验指导书为主材料**（`src/core/teaching/submission/QuestionPrompt.ts`）：system prompt 从「检验学生是否真的理解自己交上来的代码」改为「基于教师提供的指导书与教材出概念题」，明确禁止针对具体变量值、字符串空格、变量命名的微观细节题，输出字段扩展为 `task/question/intent/difficulty/hint/concepts/basis`；user prompt 段落改为「实验任务 → 实验指导书正文 → 学生薄弱点（仅用于选题）→ 代码概况（不要逐行审查）→ 运行痕迹（失败优先）→ 题数与难度要求」，指导书正文超过 12000 字截断。
 - **出题材料装配**（新增 `src/core/teaching/submission/questionMaterials.ts`）：`loadGuideText()` 按「description ≥200 字直接当正文 → 否则取优先级最高的可预览附件（md > docx > doc > pdf > txt > pptx）解析成文本，解析失败降级回 description」装配指导书，正文上限 12000 字；任何失败都只记 warning、绝不抛错阻断提交。`toDetailAttachments()` 把后端附件字段（`original_name`/`file_size`/`mime_type`）映射成面板输入形状，直接复用 `pickGuideAttachment()` 的优先级规则。
 - **提交链路接入指导书**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 在出题前装配指导书正文并传给 `generateThinkingQuestions()`，日志记录来源（description / attachment / mixed / none）与字数，`prepareSubmission` 回执新增 `guideSource` / `guideChars`，便于排查「题目为什么问不到点上」。
 
 ### Added
 
+- **自拟思考题校验与指导书建议**（新增 `src/core/teaching/submission/customQuestions.ts`）：`normalizeCustomQuestions()` 做只降级不抛错的归一化（丢非对象/空题干、题干截 500、作答截 2000、忽略客户端 `seq` 按序重排、超 35 道直接返回可读错误 `自拟思考题最多 35 道，请删减后再提交`）；`parseCustomQuestionHint()` 从指导书里识别「每个任务自拟不少于 N 道」/「共 N 道」建议（阿拉伯与中文数字，×任务数），只作为**非阻断提示**下发给面板，不参与提交校验。
+- **面板载荷装配**（新增 `src/core/teaching/submission/panelPayload.ts`）：`buildThinkingQuestionsPayload()` 统一装配面板载荷，可选字段只在有值时才写入（`0` 仍是有效值），空数组省略，`questions`/`codeFiles` 非数组时兜底为空数组，避免旧面板读到 `undefined`。
+- **提交契约支持自拟题**（`src/core/teaching/submission/bundleTypes.ts`）：新增 `BundleCustomQuestion{seq?,question,answer}`、`BundleMeta.custom_questions?`、`ThinkingQuestionsPayload.customQuestionHint?`，`BUNDLE_LIMITS` 增加 `maxCustomQuestions:35` / `maxCustomQuestionChars:500` / `maxCustomAnswerChars:2000`（与系统题上限分开计数：系统题是模型出的，自拟题是学生写的，混在一个池子里会让「模型少出题」变成「学生少问」）。
+- **面板自拟题交互**（`webview-ui/src/components/teaching/ThinkingQuestionsForm.tsx`）：思考题面板新增「自拟思考题」区 —— 只读列表（`#seq` + 摘要 + 编辑/删除）与草稿卡两态，问题必填 ≤500、作答可留空 ≤2000（右下角实时计数），重复问题只给 ⚠️ 非阻断提示，满 35 道禁用添加/追加；未保存时点「取消」或「确认提交」都先弹三选一「保存并关闭 / 放弃修改并关闭 / 取消」；编辑中草稿 300ms 防抖写入 `vscode.setState`（与原 state 合并，不覆盖其它字段），面板重载后恢复并提示「已恢复上次未保存的草稿」；指导书建议以 💡 提示显示在区域顶部。
 - **指导书任务解析**（新增 `src/core/teaching/submission/guideTaskPlanner.ts`）：`planGuideTasks()` 先让模型把指导书正文解析成结构化任务（标题/要求/概念点/阅读材料/难度，JSON 容错、20s 超时），失败或解析为空时降级为正则切分（「实验任务一：」「任务 1、」「第一部分」等标题 + 内置语法概念词典），再失败返回 `source:"none"`。结果按「assignmentId + 指导书哈希」缓存 30 分钟；全程不抛错，出题链路因此可以安全地把它当作「有则更好」的材料。
 - **教材片段召回**（新增 `src/core/teaching/submission/textbookRecall.ts`）：`recallTextbookChunks()` 按任务概念点生成 query 调 `/api/v1/wiki/search`，再逐个 `/api/v1/wiki/chunk` 取**全文**（search 的 200 字 snippet 不足以出概念题），每段 800 字、总量 6000 字、chunkId 去重、8s 超时、10 分钟缓存；wiki 不可达/为空时静默返回空数组。
 - **题数计划**（新增 `src/core/teaching/submission/questionPlan.ts`）：`planQuestionCounts()` 按设计 §8.2 给每个任务分配 1–4 道（要求长/概念多/含对比类措辞/该任务有失败或追问时 +1），代码/日志题 1–3 道，总量 clamp 到 3–30；超限时按复杂度从低到高轮转削题且每任务至少留 1 道。没有解析出任务时退回旧的 `decideQuestionCount()`。

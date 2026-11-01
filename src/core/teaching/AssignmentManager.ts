@@ -39,6 +39,7 @@ import { Logger } from "@/shared/services/Logger"
 import { normalizeServerUrl } from "./serverUrl"
 import type {
 	BundleAnswer,
+	BundleCustomQuestion,
 	BundleIngestResult,
 	BundleQuestion,
 	BundleRunTrace,
@@ -64,6 +65,8 @@ import {
 } from "./submission/questionMaterials"
 import { DEFAULT_MAX_TOTAL_QUESTIONS, planQuestionCounts, type QuestionPlan } from "./submission/questionPlan"
 import { recallTextbookChunks } from "./submission/textbookRecall"
+import { normalizeCustomQuestions, parseCustomQuestionHint } from "./submission/customQuestions"
+import { buildThinkingQuestionsPayload } from "./submission/panelPayload"
 import {
 	buildBundleMeta,
 	type CollectedCodeFile,
@@ -238,7 +241,7 @@ interface QuestionLLMCaller {
 /** 面板打开回调：由宿主（VscodeWebviewProvider）注入，避免 AssignmentManager 直接依赖 vscode 面板 */
 export type ThinkingPanelOpener = (
 	payload: ThinkingQuestionsPayload,
-	onConfirm: (answers: BundleAnswer[]) => Promise<ThinkingConfirmResult>,
+	onConfirm: (answers: BundleAnswer[], customQuestions: BundleCustomQuestion[]) => Promise<ThinkingConfirmResult>,
 ) => void
 
 /** 详情面板的两种反向调用（面板 → 扩展） */
@@ -604,7 +607,10 @@ export class AssignmentManager {
 				// 面板内部走 onConfirm 回调；这里留一条 IPC 入口便于调试与后续复用
 				case "confirmSubmission": {
 					const answers = Array.isArray(payload["answers"]) ? (payload["answers"] as BundleAnswer[]) : []
-					const result = await this.confirmSubmission(answers)
+					// 面板已清洗过一次，这里再洗一次：IPC 入口也能被调试脚本直接调用，
+					// 上传侧不能假设「调用方一定守规矩」。
+					const custom = normalizeCustomQuestions(payload["customQuestions"])
+					const result = await this.confirmSubmission(answers, custom.items)
 					postMessage({
 						command: "confirmSubmission",
 						success: result.success,
@@ -1320,7 +1326,7 @@ export class AssignmentManager {
 				postMessage({ command: "prepareSubmission", success: false, error: msg })
 				return
 			}
-			const payload: ThinkingQuestionsPayload = {
+			const payload = buildThinkingQuestionsPayload({
 				assignmentId,
 				assignmentTitle: assignment.title,
 				assignmentDescription: assignment.description,
@@ -1332,15 +1338,19 @@ export class AssignmentManager {
 				generatedBy: generated.generatedBy,
 				questionWarning: generated.warning,
 				questionCountReason: generated.decision.reason,
+				guideSource,
+				guideChars: guideText.length,
 				guideTaskCount: guideTasks.length,
 				textbookCount: materials.textbook.length,
+				// 指导书里若写了「自拟题不少于 N 道」，转成非阻断提示（不满足也能提交）
+				customQuestionHint: parseCustomQuestionHint(guideText, guideTasks.length),
 				submittedAt,
 				redactionHits,
 				unsavedFiles,
 				llmProvider: questionLLM?.provider,
 				llmModel: questionLLM?.model,
-			}
-			this.panelOpener(payload, (answers) => this.confirmSubmission(answers))
+			})
+			this.panelOpener(payload, (answers, customQuestions) => this.confirmSubmission(answers, customQuestions))
 
 			vscode.window.showInformationMessage(
 				`📦 已收集 ${codeFiles.length} 个代码文件、${log.lineCount} 行日志` +
@@ -1388,11 +1398,19 @@ export class AssignmentManager {
 	 * 一次性 multipart 上传：meta（含题目与答案）+ 日志原文 + 代码文件。
 	 * 失败不清理待提交内容，学生可以直接重试（idempotency_key 保证重试不会重复入库）。
 	 */
-	public async confirmSubmission(answers: BundleAnswer[]): Promise<ThinkingConfirmResult> {
+	public async confirmSubmission(
+		answers: BundleAnswer[],
+		customQuestions: BundleCustomQuestion[] = [],
+	): Promise<ThinkingConfirmResult> {
 		const pending = this.pendingSubmission
 		if (!pending) return { success: false, error: "提交上下文已失效，请回到任务列表重新点击上传" }
 		if (this.uploadInFlight) return { success: false, error: "正在上传，请稍候…" }
 		if (!Array.isArray(answers) || answers.length === 0) return { success: false, error: "请先完成所有思考题" }
+		// 上传侧只做最后一道防线：调用方（面板/IPC）可能已经清洗过，
+		// 但这里必须保证「进 meta 的自拟题一定合法」，否则服务端 400 会让学生重答系统题。
+		const custom = normalizeCustomQuestions(customQuestions)
+		if (custom.error) return { success: false, error: custom.error }
+		const customList = custom.items
 
 		this.uploadInFlight = true
 		try {
@@ -1410,6 +1428,7 @@ export class AssignmentManager {
 				clientVersion: this.getClientVersion(),
 				idempotencyKey: pending.idempotencyKey,
 				unsavedFiles: pending.unsavedFiles,
+				customQuestions: customList,
 			})
 
 			const response = await postBundle({
@@ -1452,7 +1471,8 @@ export class AssignmentManager {
 			const aiDependencyPercent = Math.round((result.metrics?.ai_dependency ?? 0) * 100)
 			vscode.window.showInformationMessage(
 				`✅ 实验「${pending.assignment.title}」提交成功（第 ${result.revision} 版）` +
-					`｜AI 依赖度 ${aiDependencyPercent}%｜代码文件 ${result.stored?.code_count ?? pending.codeFiles.length} 个`,
+					`｜AI 依赖度 ${aiDependencyPercent}%｜代码文件 ${result.stored?.code_count ?? pending.codeFiles.length} 个` +
+					(customList.length > 0 ? `｜自拟思考题 ${customList.length} 道` : ""),
 			)
 			Logger.log(`[AssignmentManager] 提交包上传成功 submission_id=${result.submission_id} revision=${result.revision}`)
 			return { success: true, data: result }
