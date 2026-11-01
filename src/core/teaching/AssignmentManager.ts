@@ -54,6 +54,7 @@ import {
 import type { QuestionCountPolicy } from "./submission/QuestionCountPolicy"
 import { generateThinkingQuestions } from "./submission/QuestionGenerator"
 import { describeLLMFailure, isAuthFailure, resolveQuestionLLMTargets } from "./submission/questionLLM"
+import { loadGuideText } from "./submission/questionMaterials"
 import {
 	buildBundleMeta,
 	type CollectedCodeFile,
@@ -1165,6 +1166,30 @@ export class AssignmentManager {
 				descriptionChars: (assignment.description ?? "").length,
 				codeEditCount: logEvents.codeEdit,
 			}
+			// ④'' 指导书正文：v2 的出题主材料。教师常把指导书放附件（md/docx/pdf），
+			// description 只是一句简介；两者都拿不到时降级为空正文，绝不阻断提交。
+			let guideText = ""
+			let guideSource = "none"
+			try {
+				const guide = await loadGuideText({
+					assignment: {
+						id: assignment.id,
+						description: assignment.description,
+						attachments: assignment.attachments,
+					},
+					fetchAttachmentText: (a, f) => this.fetchAttachmentText(a, f),
+				})
+				guideText = guide.text
+				guideSource = guide.source
+				if (guide.warnings.length > 0) {
+					Logger.warn(`[AssignmentManager] 指导书装配告警：${guide.warnings.join("；")}`)
+				}
+			} catch (error) {
+				// 理论上 loadGuideText 不抛；这里再兜一层，避免未来改动把提交链路带崩
+				Logger.warn("[AssignmentManager] 读取指导书失败，出题退回仅用任务描述", error as Error)
+			}
+			Logger.log(`[AssignmentManager] 出题指导书：来源=${guideSource} 字数=${guideText.length}`)
+
 			// ④' 出题：优先 LLM，失败/不可用自动降级为模板题（Q-8：绝不阻断提交）
 			// 模型与 API Key 直接取 Cline 自带设置（actModeApiProvider / actModeApiModelId），
 			// 学生平时聊天能用的配置就是出题能用的配置，无需另填 key。
@@ -1179,6 +1204,7 @@ export class AssignmentManager {
 					})),
 					runTraces,
 					logLineCount: log.lineCount,
+					guideText,
 					policy: this.readThinkingQuestionPolicy(),
 				},
 				{ callLLM: questionLLM?.complete },
@@ -1254,6 +1280,8 @@ export class AssignmentManager {
 					generatedBy: generated.generatedBy,
 					warning: generated.warning,
 					questionCountReason: generated.decision.reason,
+					guideSource,
+					guideChars: guideText.length,
 					llmProvider: questionLLM?.provider,
 					llmModel: questionLLM?.model,
 					redactionHits,

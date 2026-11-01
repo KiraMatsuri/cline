@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] — 2026-11-01
+
+### Changed
+
+- **思考题 v2：以实验指导书为主材料**（`src/core/teaching/submission/QuestionPrompt.ts`）：system prompt 从「检验学生是否真的理解自己交上来的代码」改为「基于教师提供的指导书与教材出概念题」，明确禁止针对具体变量值、字符串空格、变量命名的微观细节题，输出字段扩展为 `task/question/intent/difficulty/hint/concepts/basis`；user prompt 段落改为「实验任务 → 实验指导书正文 → 学生薄弱点（仅用于选题）→ 代码概况（不要逐行审查）→ 运行痕迹（失败优先）→ 题数与难度要求」，指导书正文超过 12000 字截断。
+- **出题材料装配**（新增 `src/core/teaching/submission/questionMaterials.ts`）：`loadGuideText()` 按「description ≥200 字直接当正文 → 否则取优先级最高的可预览附件（md > docx > doc > pdf > txt > pptx）解析成文本，解析失败降级回 description」装配指导书，正文上限 12000 字；任何失败都只记 warning、绝不抛错阻断提交。`toDetailAttachments()` 把后端附件字段（`original_name`/`file_size`/`mime_type`）映射成面板输入形状，直接复用 `pickGuideAttachment()` 的优先级规则。
+- **提交链路接入指导书**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 在出题前装配指导书正文并传给 `generateThinkingQuestions()`，日志记录来源（description / attachment / mixed / none）与字数，`prepareSubmission` 回执新增 `guideSource` / `guideChars`，便于排查「题目为什么问不到点上」。
+
 ## [Unreleased] — 2026-10-25
 
 ### Added

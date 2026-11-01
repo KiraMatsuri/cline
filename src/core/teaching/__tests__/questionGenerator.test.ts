@@ -234,3 +234,56 @@ describe("思考题解析细节（P1-1）", () => {
 		filled.mixed.should.be.true()
 	})
 })
+
+describe("prompt v2：以指导书与概念为主（P1 / M-13~M-16）", () => {
+	it("M-13 system prompt 改为概念优先，并禁止微观细节题", async () => {
+		const spy: { system?: string; user?: string } = {}
+		await generateThinkingQuestions(
+			{ signals: signals({ descriptionChars: 120 }), assignment: ASSIGNMENT, codeFiles: CODE },
+			{ callLLM: llmReturning(jsonQuestions(3), spy) },
+		)
+		;(spy.system ?? "").should.containEql("实验指导书")
+		;(spy.system ?? "").should.containEql("概念")
+		;(spy.system ?? "").should.containEql("变量值")
+		;(spy.system ?? "").should.containEql("变量命名")
+		// 新输出字段：解析层要能容忍（P1 不消费，但 prompt 已经要求模型给出）
+		;(spy.system ?? "").should.containEql("basis")
+		;(spy.system ?? "").should.containEql("task")
+	})
+
+	it("M-14 guideText 注入「实验指导书正文」段，且优先于 description", async () => {
+		const spy: { system?: string; user?: string } = {}
+		await generateThinkingQuestions(
+			{
+				signals: signals({ descriptionChars: 120 }),
+				assignment: { ...ASSIGNMENT, description: "一句简介" },
+				codeFiles: CODE,
+				guideText: "实验任务一：创建采购数据，使用 type() 判断类型。",
+			},
+			{ callLLM: llmReturning(jsonQuestions(3), spy) },
+		)
+		;(spy.user ?? "").should.containEql("### 实验指导书正文")
+		;(spy.user ?? "").should.containEql("创建采购数据")
+		;(spy.user ?? "").should.containEql("type()")
+	})
+
+	it("M-15 没有 guideText 时回退 description（老调用方不炸）", async () => {
+		const spy: { system?: string; user?: string } = {}
+		await generateThinkingQuestions(
+			{ signals: signals({ descriptionChars: 120 }), assignment: ASSIGNMENT, codeFiles: CODE },
+			{ callLLM: llmReturning(jsonQuestions(3), spy) },
+		)
+		;(spy.user ?? "").should.containEql("### 实验指导书正文")
+		;(spy.user ?? "").should.containEql("用你熟悉的语言实现 LRU")
+	})
+
+	it("M-16 代码与运行痕迹段标注「仅用于判断薄弱点，不要逐行审查」", async () => {
+		const spy: { system?: string; user?: string } = {}
+		await generateThinkingQuestions(
+			{ signals: signals({ descriptionChars: 120 }), assignment: ASSIGNMENT, codeFiles: CODE },
+			{ callLLM: llmReturning(jsonQuestions(3), spy) },
+		)
+		;(spy.user ?? "").should.containEql("不要逐行审查")
+		;(spy.user ?? "").should.containEql("仅用于判断薄弱点")
+	})
+})

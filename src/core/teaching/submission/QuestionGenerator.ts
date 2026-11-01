@@ -22,6 +22,11 @@ export interface QuestionGeneratorInput {
 	runTraces?: BundleRunTrace[]
 	logLineCount?: number
 	policy?: QuestionCountPolicy
+	/**
+	 * 指导书正文（P1：由 questionMaterials.loadGuideText 装配）。
+	 * 缺省时 prompt 回退 assignment.description，保证老调用方行为不变。
+	 */
+	guideText?: string
 }
 
 export interface QuestionGeneratorDeps {
@@ -174,6 +179,7 @@ export async function generateThinkingQuestions(
 		codeFiles: input.codeFiles,
 		runTraces: input.runTraces,
 		logLineCount: input.logLineCount,
+		guideText: input.guideText,
 	})
 
 	let raw = ""
