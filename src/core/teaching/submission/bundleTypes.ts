@@ -36,12 +36,15 @@ export const BUNDLE_LIMITS = {
 	maxCodeFiles: 20,
 	maxCodeFileBytes: 1024 * 1024,
 	maxTotalBytes: 25 * 1024 * 1024,
-	maxQuestions: 5,
+	/** 系统思考题上限（v2 裁定 30：6 任务 4×6+3=27，7 任务理论 31 → 夹到 30） */
+	maxQuestions: 30,
 	minQuestions: 3,
 } as const
 
 export type QuestionDifficulty = "easy" | "medium" | "hard"
 export type QuestionSource = "llm" | "template"
+/** 题目主要依据哪类材料（v2 新增，教师端按此解释「为什么问这个」） */
+export type QuestionBasis = "guide" | "textbook" | "code" | "log"
 
 /** 思考题（seq 从 1 开始，答案按 seq 对齐） */
 export interface BundleQuestion {
@@ -52,6 +55,12 @@ export interface BundleQuestion {
 	difficulty?: QuestionDifficulty
 	hint?: string
 	source?: QuestionSource
+	/** 对应实验任务的序号（1-based）；"code" 表示代码/日志类薄弱点题 */
+	task?: number | "code"
+	/** 该题考察的概念点（如 ["type()", "动态类型"]） */
+	concepts?: string[]
+	/** 材料依据，教师端用来分组与解释 */
+	basis?: QuestionBasis
 }
 
 /** 学生对某道题的回答 */
@@ -148,6 +157,14 @@ export interface ThinkingQuestionsPayload {
 	questionWarning?: string
 	/** 题数决策依据（例如「按材料计分 3 分算出 4 题」） */
 	questionCountReason?: string
+	/** 指导书正文来源（description/attachment/mixed/none），面板据此提示「未取到指导书」 */
+	guideSource?: string
+	/** 指导书正文字数 */
+	guideChars?: number
+	/** 从指导书解析出的实验任务数（0 表示解析失败、退回旧策略） */
+	guideTaskCount?: number
+	/** 教材召回片段数 */
+	textbookCount?: number
 	submittedAt: string
 	/** 已打码的敏感信息处数（BN-11） */
 	redactionHits?: number

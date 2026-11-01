@@ -8,6 +8,20 @@
 - **出题材料装配**（新增 `src/core/teaching/submission/questionMaterials.ts`）：`loadGuideText()` 按「description ≥200 字直接当正文 → 否则取优先级最高的可预览附件（md > docx > doc > pdf > txt > pptx）解析成文本，解析失败降级回 description」装配指导书，正文上限 12000 字；任何失败都只记 warning、绝不抛错阻断提交。`toDetailAttachments()` 把后端附件字段（`original_name`/`file_size`/`mime_type`）映射成面板输入形状，直接复用 `pickGuideAttachment()` 的优先级规则。
 - **提交链路接入指导书**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 在出题前装配指导书正文并传给 `generateThinkingQuestions()`，日志记录来源（description / attachment / mixed / none）与字数，`prepareSubmission` 回执新增 `guideSource` / `guideChars`，便于排查「题目为什么问不到点上」。
 
+### Added
+
+- **指导书任务解析**（新增 `src/core/teaching/submission/guideTaskPlanner.ts`）：`planGuideTasks()` 先让模型把指导书正文解析成结构化任务（标题/要求/概念点/阅读材料/难度，JSON 容错、20s 超时），失败或解析为空时降级为正则切分（「实验任务一：」「任务 1、」「第一部分」等标题 + 内置语法概念词典），再失败返回 `source:"none"`。结果按「assignmentId + 指导书哈希」缓存 30 分钟；全程不抛错，出题链路因此可以安全地把它当作「有则更好」的材料。
+- **教材片段召回**（新增 `src/core/teaching/submission/textbookRecall.ts`）：`recallTextbookChunks()` 按任务概念点生成 query 调 `/api/v1/wiki/search`，再逐个 `/api/v1/wiki/chunk` 取**全文**（search 的 200 字 snippet 不足以出概念题），每段 800 字、总量 6000 字、chunkId 去重、8s 超时、10 分钟缓存；wiki 不可达/为空时静默返回空数组。
+- **题数计划**（新增 `src/core/teaching/submission/questionPlan.ts`）：`planQuestionCounts()` 按设计 §8.2 给每个任务分配 1–4 道（要求长/概念多/含对比类措辞/该任务有失败或追问时 +1），代码/日志题 1–3 道，总量 clamp 到 3–30；超限时按复杂度从低到高轮转削题且每任务至少留 1 道。没有解析出任务时退回旧的 `decideQuestionCount()`。
+
+### Changed
+
+- **prompt v2 补齐任务/教材/对话/薄弱点段**（`src/core/teaching/submission/QuestionPrompt.ts`）：user prompt 在「实验任务」下新增「解析出的实验任务」列表，并加入「教材参考片段」「学生薄弱点」「对话摘要」三段；「本次要求」改为按 `QuestionPlan` 逐任务给出题数（任务 1 出 N 道、代码/日志题 M 道、总题数 K 道），没有计划时保持旧的单总数文案。
+- **出题材料装配扩展**（`src/core/teaching/submission/questionMaterials.ts`）：新增 `buildDialogueMaterial()`（最近 3 轮学生提问 + 最后一条助手回答，去 DSML/工具标签、密钥打码、≤1500 字，附带「为什么/区别/报错」类追问计数）、`buildWeaknessMaterial()`（失败命令 + 报错那一行 + 学生卡住的追问，各 ≤6 条）、`buildTextbookQueries()` 与 `assembleQuestionMaterials()`（教材总预算 6000 字，超预算整段跳过，meta 记录来源与字数）。
+- **生成器接题数计划与任务分组兜底**（`src/core/teaching/submission/QuestionGenerator.ts`、`thinkingQuestions.ts`）：有 `plan` 时题数以计划为准（上限 30），解析器额外接受 `task/concepts/basis`（非法值降级）；模型给少/不可用时改为按任务出概念题模板（新增 `buildTaskTemplateQuestions()`），保证每道题都能对应到任务与概念点，而不是退回泛泛而问的旧 7 题模板。
+- **提交链路串起出题材料流水线**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 依次执行「指导书 → 任务解析 → 教材召回 → 对话/薄弱点装配 → 题数计划 → 出题」，每一步单独 try/catch 降级（任一步失败只是少一类材料，绝不阻断提交），日志记录任务数/召回 query 数与片段数/题数计划；`prepareSubmission` 回执新增 `guideTaskCount`/`textbookCount`/`textbookQueryCount`。
+- **提交契约扩展**（`src/core/teaching/submission/bundleTypes.ts`）：`BUNDLE_LIMITS.maxQuestions` 5→30（v2 按任务出题后题数显著增加，仍保留 `minQuestions` 3），`BundleQuestion` 新增可选 `task`/`concepts`/`basis`，`ThinkingQuestionsPayload` 新增 `guideTaskCount`/`textbookCount`；新字段全部可选，旧服务端与旧面板不受影响。
+
 ## [Unreleased] — 2026-10-25
 
 ### Added

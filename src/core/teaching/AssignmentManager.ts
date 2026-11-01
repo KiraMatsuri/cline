@@ -54,7 +54,16 @@ import {
 import type { QuestionCountPolicy } from "./submission/QuestionCountPolicy"
 import { generateThinkingQuestions } from "./submission/QuestionGenerator"
 import { describeLLMFailure, isAuthFailure, resolveQuestionLLMTargets } from "./submission/questionLLM"
-import { loadGuideText } from "./submission/questionMaterials"
+import { type GuideTask, planGuideTasks } from "./submission/guideTaskPlanner"
+import {
+	assembleQuestionMaterials,
+	buildTextbookQueries,
+	type GuideMaterial,
+	loadGuideText,
+	type TextbookMaterial,
+} from "./submission/questionMaterials"
+import { DEFAULT_MAX_TOTAL_QUESTIONS, planQuestionCounts, type QuestionPlan } from "./submission/questionPlan"
+import { recallTextbookChunks } from "./submission/textbookRecall"
 import {
 	buildBundleMeta,
 	type CollectedCodeFile,
@@ -209,6 +218,8 @@ interface PendingSubmission {
 	/** 出题使用的模型（直接来自 Cline 设置；缺省表示降级为通用题） */
 	llmProvider?: string
 	llmModel?: string
+	/** 本次出题的题数计划（P2：任务题分配 + 代码/日志题），确认提交时用于校验答案条数 */
+	questionPlan?: QuestionPlan
 }
 
 /**
@@ -1168,10 +1179,9 @@ export class AssignmentManager {
 			}
 			// ④'' 指导书正文：v2 的出题主材料。教师常把指导书放附件（md/docx/pdf），
 			// description 只是一句简介；两者都拿不到时降级为空正文，绝不阻断提交。
-			let guideText = ""
-			let guideSource = "none"
+			let guide: GuideMaterial = { text: "", source: "none", truncated: false, warnings: [] }
 			try {
-				const guide = await loadGuideText({
+				guide = await loadGuideText({
 					assignment: {
 						id: assignment.id,
 						description: assignment.description,
@@ -1179,8 +1189,6 @@ export class AssignmentManager {
 					},
 					fetchAttachmentText: (a, f) => this.fetchAttachmentText(a, f),
 				})
-				guideText = guide.text
-				guideSource = guide.source
 				if (guide.warnings.length > 0) {
 					Logger.warn(`[AssignmentManager] 指导书装配告警：${guide.warnings.join("；")}`)
 				}
@@ -1188,12 +1196,79 @@ export class AssignmentManager {
 				// 理论上 loadGuideText 不抛；这里再兜一层，避免未来改动把提交链路带崩
 				Logger.warn("[AssignmentManager] 读取指导书失败，出题退回仅用任务描述", error as Error)
 			}
+			const guideText = guide.text
+			const guideSource = guide.source
 			Logger.log(`[AssignmentManager] 出题指导书：来源=${guideSource} 字数=${guideText.length}`)
 
-			// ④' 出题：优先 LLM，失败/不可用自动降级为模板题（Q-8：绝不阻断提交）
+			// ④''' 出题材料装配（v2 §5–§6）：指导书 → 任务解析 → 教材召回 → 对话/薄弱点。
+			// 每一步都可失败降级：材料只影响题目质量，任何一步挂了都只是「少一类材料」，
+			// 绝不能让出题或提交失败（Q-8）。
 			// 模型与 API Key 直接取 Cline 自带设置（actModeApiProvider / actModeApiModelId），
-			// 学生平时聊天能用的配置就是出题能用的配置，无需另填 key。
+			// 学生平时聊天能用的配置就是出题能用的配置，无需另填 key；任务解析也复用它。
 			const questionLLM = this.createQuestionLLMCaller()
+
+			let guideTasks: GuideTask[] = []
+			try {
+				const guidePlan = await planGuideTasks(guideText, { callLLM: questionLLM?.complete })
+				guideTasks = guidePlan.tasks
+				Logger.log(
+					`[AssignmentManager] 指导书任务解析：来源=${guidePlan.source} 任务数=${guideTasks.length}` +
+						`${guidePlan.reason ? ` 原因=${guidePlan.reason}` : ""}`,
+				)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 指导书任务解析失败，出题退回旧策略", error as Error)
+			}
+
+			let textbook: TextbookMaterial[] = []
+			let textbookQueryCount = 0
+			try {
+				const queries = buildTextbookQueries(guideTasks)
+				textbookQueryCount = queries.length
+				if (queries.length > 0) {
+					// 必须取 chunk 全文：wiki search 只回 200 字 snippet，用它出题只能问很浅的东西
+					const chunks = await recallTextbookChunks(queries, { apiBase: this.apiBase })
+					textbook = chunks.map((chunk) => ({
+						title: chunk.title,
+						text: chunk.text,
+						sourceChunkId: chunk.chunkId,
+					}))
+				}
+				Logger.log(`[AssignmentManager] 教材召回：query=${textbookQueryCount} 片段=${textbook.length}`)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 教材召回失败，本次出题不使用教材片段", error as Error)
+			}
+
+			// 对话摘要与薄弱点都来自日志切片（已脱敏），装配失败也只是少一类材料
+			const materials = assembleQuestionMaterials({
+				guide,
+				textbook,
+				logBuffer: log.buffer,
+				runTraces,
+				codeFiles: codeFiles.map((file) => ({ relPath: file.relPath, content: file.buffer.toString("utf8") })),
+			})
+			if (materials.meta.warnings.length > 0) {
+				Logger.warn(`[AssignmentManager] 出题材料告警：${materials.meta.warnings.join("；")}`)
+			}
+
+			// 题数计划：有任务时按任务复杂度分配（总上限 30），没有任务时由生成器退回旧策略
+			const questionPlan: QuestionPlan = planQuestionCounts({
+				tasks: guideTasks,
+				signals,
+				codeFiles: codeFiles.length,
+				runTraces,
+				weakness: {
+					failedCommands: materials.weakness.failedCommands.length,
+					errorHints: materials.weakness.errorHints.length,
+				},
+				questionHints: materials.dialogue.questionHints,
+				policy: { maxTotal: DEFAULT_MAX_TOTAL_QUESTIONS },
+			})
+			Logger.log(
+				`[AssignmentManager] 题数计划：总=${questionPlan.total} 任务题=[${questionPlan.taskCounts.join(",")}]` +
+					` 代码题=${questionPlan.codeCount}`,
+			)
+
+			// ④' 出题：优先 LLM，失败/不可用自动降级为模板题（Q-8：绝不阻断提交）
 			const generated = await generateThinkingQuestions(
 				{
 					signals,
@@ -1205,6 +1280,11 @@ export class AssignmentManager {
 					runTraces,
 					logLineCount: log.lineCount,
 					guideText,
+					tasks: guideTasks,
+					textbook: materials.textbook,
+					dialogue: materials.dialogue,
+					weakness: materials.weakness,
+					plan: questionPlan,
 					policy: this.readThinkingQuestionPolicy(),
 				},
 				{ callLLM: questionLLM?.complete },
@@ -1230,6 +1310,7 @@ export class AssignmentManager {
 				redactionHits,
 				llmProvider: questionLLM?.provider,
 				llmModel: questionLLM?.model,
+				questionPlan,
 			}
 
 			// ⑤ 开面板
@@ -1251,6 +1332,8 @@ export class AssignmentManager {
 				generatedBy: generated.generatedBy,
 				questionWarning: generated.warning,
 				questionCountReason: generated.decision.reason,
+				guideTaskCount: guideTasks.length,
+				textbookCount: materials.textbook.length,
 				submittedAt,
 				redactionHits,
 				unsavedFiles,
@@ -1282,6 +1365,9 @@ export class AssignmentManager {
 					questionCountReason: generated.decision.reason,
 					guideSource,
 					guideChars: guideText.length,
+					guideTaskCount: guideTasks.length,
+					textbookCount: materials.textbook.length,
+					textbookQueryCount,
 					llmProvider: questionLLM?.provider,
 					llmModel: questionLLM?.model,
 					redactionHits,

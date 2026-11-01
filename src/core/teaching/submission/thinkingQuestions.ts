@@ -20,6 +20,7 @@
 
 import type { BundleQuestion, QuestionDifficulty } from "./bundleTypes"
 import { BUNDLE_LIMITS } from "./bundleTypes"
+import type { GuideTask } from "./guideTaskPlanner"
 
 /** 出题所依赖的信号（都由 SubmissionPackager 在本地统计，零网络开销） */
 export interface QuestionSignals {
@@ -169,4 +170,88 @@ export function buildTemplateQuestions(ctx: TemplateQuestionContext): BundleQues
 		difficulty: c.difficulty,
 		source: "template" as const,
 	}))
+}
+
+/**
+ * 按任务分组的模板题（v2 §7.4 兜底）。
+ *
+ * 为什么必须分组：v2 的题目要能对应「某个任务 + 某个概念点」，指导书解析成功时
+ * 再用旧 7 题模板会立刻退回「泛泛而问」，教师端也无法按任务归类。
+ * 每个任务给 4 个候选（概念定义 / 相近概念区别 / 迁移推演 / 易错点），按难度阶梯取；
+ * 代码/日志题单独补，最后由调用方统一截断/补齐。
+ */
+export function buildTaskTemplateQuestions(
+	tasks: GuideTask[],
+	taskCounts: number[],
+	signals: QuestionSignals,
+	codeCount = 0,
+): BundleQuestion[] {
+	if (!tasks || tasks.length === 0) return []
+
+	const questions: BundleQuestion[] = []
+	const push = (question: string, intent: string, difficulty: QuestionDifficulty, task: number | "code", basis: BundleQuestion["basis"]) => {
+		questions.push({ seq: questions.length + 1, question, intent, difficulty, source: "template", task, basis })
+	}
+
+	tasks.forEach((task, taskIndex) => {
+		// 每任务 1-4 道：调用方（planQuestionCounts）已算好，这里只负责不越界
+		const wanted = Math.max(1, Math.min(4, taskCounts[taskIndex] ?? 1))
+		const concepts = (task.concepts ?? []).filter((c) => !!c && c.trim().length > 0)
+		const first = concepts[0] ?? "本任务的关键步骤"
+		const second = concepts[1] ?? "与之相近的写法"
+		const ladder: Array<{ question: string; intent: string; difficulty: QuestionDifficulty }> = [
+			{
+				question: "在「" + task.title + "」这个任务里，" + first + "是什么？请结合任务中的用法，用自己的话说清它的作用和适用场景。",
+				intent: "考察 " + task.title + " 的概念理解",
+				difficulty: "easy",
+			},
+			{
+				question: "「" + task.title + "」中 " + first + " 和 " + second + " 有什么区别？什么情况下你会选其中一个而不用另一个？",
+				intent: "考察 " + task.title + " 的相近概念辨析",
+				difficulty: "medium",
+			},
+			{
+				question: "如果要修改「" + task.title + "」里对 " + first + " 的处理（例如换一种数据类型或写法），结果会有什么变化？为什么？",
+				intent: "考察 " + task.title + " 的迁移与推演",
+				difficulty: "medium",
+			},
+			{
+				question: "在「" + task.title + "」里，" + first + " 最容易出错的地方是什么？你会用什么办法提前发现并验证自己的理解？",
+				intent: "考察 " + task.title + " 的易错点与验证意识",
+				difficulty: "hard",
+			},
+		]
+		for (let i = 0; i < wanted; i++) {
+			const item = ladder[i % ladder.length]
+			push(item.question, item.intent, item.difficulty, task.index, "guide")
+		}
+	})
+
+	// 代码/日志类题：只问「怎么排查、为什么错」这类概念题，不问具体变量值
+	const codeLadder = [
+		{
+			question: "这次实验里失败的命令或报错，你会按什么顺序排查？请说明每一步想验证的是哪个概念。",
+			intent: "考察调试思路与概念定位",
+			difficulty: "medium" as QuestionDifficulty,
+		},
+		{
+			question: "同样的代码在同学机器上能跑通、你这里报错，你会先怀疑哪一类原因（语法、数据、环境）？为什么？",
+			intent: "考察报错归因与迁移判断",
+			difficulty: "hard" as QuestionDifficulty,
+		},
+		{
+			question:
+				signals.codeEditCount > 0
+					? "你手动改过 " + signals.codeEditCount + " 次代码。挑一处说明：当时是哪个概念没想清楚，正确理解应该是什么？"
+					: "如果这段代码运行结果和预期不一样，你会怎样把问题缩小到几行？请描述你的定位思路。",
+			intent: "考察自我纠错与概念澄清",
+			difficulty: "medium" as QuestionDifficulty,
+		},
+	]
+	for (let i = 0; i < Math.max(0, Math.min(3, codeCount)); i++) {
+		const item = codeLadder[i % codeLadder.length]
+		push(item.question, item.intent, item.difficulty, "code", "log")
+	}
+
+	return questions.slice(0, BUNDLE_LIMITS.maxQuestions)
 }

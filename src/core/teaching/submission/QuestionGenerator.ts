@@ -1,7 +1,16 @@
-import type { BundleQuestion, BundleRunTrace, QuestionDifficulty } from "./bundleTypes"
+import type { BundleQuestion, BundleRunTrace, QuestionBasis, QuestionDifficulty } from "./bundleTypes"
+import { BUNDLE_LIMITS } from "./bundleTypes"
+import type { GuideTask } from "./guideTaskPlanner"
+import type { QuestionPlan } from "./questionPlan"
 import { decideQuestionCount, type QuestionCountDecision, type QuestionCountPolicy } from "./QuestionCountPolicy"
 import { buildQuestionUserPrompt, QUESTION_SYSTEM_PROMPT } from "./QuestionPrompt"
-import { buildTemplateQuestions, type QuestionSignals, type TemplateQuestionContext } from "./thinkingQuestions"
+import type { DialogueMaterial, TextbookMaterial, WeaknessMaterial } from "./questionMaterials"
+import {
+	buildTaskTemplateQuestions,
+	buildTemplateQuestions,
+	type QuestionSignals,
+	type TemplateQuestionContext,
+} from "./thinkingQuestions"
 
 /**
  * 思考题生成（P1-1）
@@ -27,6 +36,23 @@ export interface QuestionGeneratorInput {
 	 * 缺省时 prompt 回退 assignment.description，保证老调用方行为不变。
 	 */
 	guideText?: string
+	/** 指导书解析出的任务（P2：planGuideTasks 结果；空 = 解析失败，退回旧策略） */
+	tasks?: GuideTask[]
+	/** 教材召回片段（P2） */
+	textbook?: TextbookMaterial[]
+	/** 对话摘要（P2） */
+	dialogue?: DialogueMaterial
+	/** 薄弱点（P2） */
+	weakness?: WeaknessMaterial
+	/** 题数计划（P2）：给了就按它分配每任务题数与代码题数 */
+	plan?: QuestionPlan
+}
+
+/** 模板兜底时按任务分组所需的上下文（缺省则回退旧的 7 题模板） */
+export interface TemplateGrouping {
+	tasks: GuideTask[]
+	taskCounts: number[]
+	codeCount: number
 }
 
 export interface QuestionGeneratorDeps {
@@ -77,6 +103,39 @@ function extractJsonPayload(text: string): unknown {
 	return null
 }
 
+/** 模型可能把任务序号写成 "2"/2 或 "code"/"代码"：统一成契约里的 number | "code" */
+function normalizeTask(raw: unknown): number | "code" | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) return Math.floor(raw)
+	if (typeof raw === "string") {
+		const trimmed = raw.trim()
+		if (/^(code|代码|日志|code\/log)$/i.test(trimmed)) return "code"
+		const parsed = Number(trimmed)
+		if (Number.isFinite(parsed) && parsed >= 1) return Math.floor(parsed)
+	}
+	return undefined
+}
+
+/** 概念点最多 6 个、每个 40 字：多了会挤掉 prompt 预算，也说明模型在堆词 */
+function normalizeConcepts(raw: unknown): string[] | undefined {
+	const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[、,，/|]/) : []
+	const concepts = list
+		.filter((item): item is string => typeof item === "string")
+		.map((item) => item.trim().slice(0, 40))
+		.filter((item) => item.length > 0)
+		.slice(0, 6)
+	return concepts.length > 0 ? concepts : undefined
+}
+
+/** basis 非法值一律丢弃（契约里是枚举，随便塞字符串会让教师端分组出错） */
+function normalizeBasis(raw: unknown): QuestionBasis | undefined {
+	const value = String(raw ?? "").trim().toLowerCase()
+	if (value === "guide" || value === "指导书" || value === "任务") return "guide"
+	if (value === "textbook" || value === "教材") return "textbook"
+	if (value === "code" || value === "代码") return "code"
+	if (value === "log" || value === "日志" || value === "运行") return "log"
+	return undefined
+}
+
 function toQuestion(raw: unknown): BundleQuestion | null {
 	if (typeof raw === "string") {
 		const text = raw.trim()
@@ -90,6 +149,9 @@ function toQuestion(raw: unknown): BundleQuestion | null {
 	if (!text) return null
 	const hint = [record.hint, record["提示"]].find((v) => typeof v === "string" && v.trim()) as string | undefined
 	const intent = [record.intent, record["考察点"]].find((v) => typeof v === "string" && v.trim()) as string | undefined
+	const task = normalizeTask(record.task ?? record["任务"])
+	const concepts = normalizeConcepts(record.concepts ?? record["概念"] ?? record["概念点"])
+	const basis = normalizeBasis(record.basis ?? record["依据"])
 	return {
 		seq: 0,
 		question: text.trim().slice(0, 400),
@@ -97,6 +159,9 @@ function toQuestion(raw: unknown): BundleQuestion | null {
 		difficulty: normalizeDifficulty(record.difficulty ?? record["难度"]),
 		hint: hint?.trim().slice(0, 200),
 		source: "llm",
+		...(task !== undefined ? { task } : {}),
+		...(concepts ? { concepts } : {}),
+		...(basis ? { basis } : {}),
 	}
 }
 
@@ -122,17 +187,29 @@ export function parseQuestionsJson(text: string, limit: number): BundleQuestion[
 	return parsed.map((q, i) => ({ ...q, seq: i + 1 }))
 }
 
+/**
+ * 选兜底模板：指导书解析出任务时按任务出概念题（v2 §7.4），
+ * 否则退回旧的 7 题模板（兼容未解析出任务的旧作业）。
+ */
+function pickTemplates(ctx: TemplateQuestionContext, grouping?: TemplateGrouping): BundleQuestion[] {
+	if (grouping && grouping.tasks.length > 0) {
+		return buildTaskTemplateQuestions(grouping.tasks, grouping.taskCounts, ctx.signals, grouping.codeCount)
+	}
+	return buildTemplateQuestions(ctx)
+}
+
 /** 用模板题把缺口补齐；返回最终题目与「是否混用了模板」 */
 export function fillWithTemplates(
 	llmQuestions: BundleQuestion[],
 	ctx: TemplateQuestionContext,
 	count: number,
+	grouping?: TemplateGrouping,
 ): { questions: BundleQuestion[]; mixed: boolean } {
 	const questions = llmQuestions.slice(0, count).map((q, i) => ({ ...q, seq: i + 1 }))
 	if (questions.length >= count) return { questions, mixed: false }
 
 	const seen = new Set(questions.map((q) => q.question.replace(/\s+/g, "")))
-	const templates = buildTemplateQuestions(ctx)
+	const templates = pickTemplates(ctx, grouping)
 	for (const t of templates) {
 		if (questions.length >= count) break
 		const key = t.question.replace(/\s+/g, "")
@@ -147,16 +224,24 @@ export async function generateThinkingQuestions(
 	input: QuestionGeneratorInput,
 	deps: QuestionGeneratorDeps = {},
 ): Promise<QuestionGeneratorOutcome> {
-	const decision = decideQuestionCount(input.signals, input.policy)
-	const count = decision.count
+	const legacy = decideQuestionCount(input.signals, input.policy)
+	// 有任务计划就以它为准（P2 §8.2）；没有任务时仍是旧的计分策略
+	const planned = input.plan && input.plan.total > 0 ? input.plan : undefined
+	const count = Math.min(planned ? planned.total : legacy.count, BUNDLE_LIMITS.maxQuestions)
+	const decision: QuestionCountDecision = planned
+		? { count, score: legacy.score, mode: legacy.mode, reason: planned.reason }
+		: { ...legacy, count }
 	const ctx: TemplateQuestionContext = {
 		assignmentTitle: input.assignment.title,
 		assignmentId: input.assignment.id,
 		description: input.assignment.description,
 		signals: input.signals,
 	}
+	const grouping: TemplateGrouping | undefined = planned
+		? { tasks: input.tasks ?? [], taskCounts: planned.taskCounts, codeCount: planned.codeCount }
+		: undefined
 	const templateOutcome = (warning: string): QuestionGeneratorOutcome => ({
-		questions: buildTemplateQuestions(ctx)
+		questions: pickTemplates(ctx, grouping)
 			.slice(0, count)
 			.map((q, i) => ({ ...q, seq: i + 1, source: "template" })),
 		count,
@@ -180,6 +265,11 @@ export async function generateThinkingQuestions(
 		runTraces: input.runTraces,
 		logLineCount: input.logLineCount,
 		guideText: input.guideText,
+		tasks: input.tasks,
+		textbook: input.textbook,
+		dialogue: input.dialogue,
+		weakness: input.weakness,
+		plan: input.plan,
 	})
 
 	let raw = ""
@@ -194,7 +284,7 @@ export async function generateThinkingQuestions(
 		return templateOutcome("模型没有返回可用的思考题，已使用通用思考题")
 	}
 
-	const filled = fillWithTemplates(llmQuestions, ctx, count)
+	const filled = fillWithTemplates(llmQuestions, ctx, count, grouping)
 	return {
 		questions: filled.questions,
 		count: filled.questions.length,
