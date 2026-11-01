@@ -27,6 +27,10 @@
 - **提交链路串起出题材料流水线**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 依次执行「指导书 → 任务解析 → 教材召回 → 对话/薄弱点装配 → 题数计划 → 出题」，每一步单独 try/catch 降级（任一步失败只是少一类材料，绝不阻断提交），日志记录任务数/召回 query 数与片段数/题数计划；`prepareSubmission` 回执新增 `guideTaskCount`/`textbookCount`/`textbookQueryCount`。
 - **提交契约扩展**（`src/core/teaching/submission/bundleTypes.ts`）：`BUNDLE_LIMITS.maxQuestions` 5→30（v2 按任务出题后题数显著增加，仍保留 `minQuestions` 3），`BundleQuestion` 新增可选 `task`/`concepts`/`basis`，`ThinkingQuestionsPayload` 新增 `guideTaskCount`/`textbookCount`；新字段全部可选，旧服务端与旧面板不受影响。
 
+### Fixed
+
+- **对话摘要残留工具标签**（`questionMaterials.ts` 的 `stripToolTags`）：此前只清最内层 `<invoke>`/`<parameter>`，嵌套的工具调用块会漏下 `</function_calls>` 这类残余，进了出题 prompt；现在补一道通用工具标签清理，并把残余尖括号替换成空格，保证摘要里只有自然语言。
+
 ## [Unreleased] — 2026-10-25
 
 ### Added
