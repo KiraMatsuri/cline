@@ -108,6 +108,9 @@ import {
 	normalizeGuideMarkdown,
 	validateGuide,
 } from "./experimentGuide"
+import { HostProvider } from "@hosts/host-provider"
+import { writeReferenceCache } from "./referenceCodeCache"
+import { planStarterFiles, type StarterAttachmentInput, type StarterFilesPlan } from "./starterFiles"
 
 // ============================================================================
 //  类型定义
@@ -130,6 +133,8 @@ export interface Attachment {
 	original_name: string
 	file_size: number
 	mime_type: string
+	/** 附件角色（material 资料 / starter 起始代码 / reference 参考代码），旧后端缺省为 material */
+	role?: string
 }
 
 /** 学生信息 — 可持久化到 VS Code 全局状态中 */
@@ -344,9 +349,16 @@ export class AssignmentManager {
 	/** 会话态广播（宿主注入：把 new/ended 推给侧栏，实验态横幅据此显隐） */
 	private sessionBroadcaster: ((view: ExperimentSessionView) => void) | null = null
 
-	constructor(apiBase?: string) {
+	/**
+	 * 参考代码缓存的存储根（全局存储，绝不写进学生工作区）。
+	 * 缺省取宿主全局存储目录，测试可注入临时目录。
+	 */
+	private storageRoot: string
+
+	constructor(apiBase?: string, options: { storageRoot?: string } = {}) {
 		// 若调用方未传值，使用默认兜底；后续可通过 refreshApiBaseFromConfig 或 setApiBase 覆盖
 		this.apiBase = AssignmentManager.normalizeApiBase(apiBase ?? AssignmentManager.DEFAULT_API_BASE)
+		this.storageRoot = options?.storageRoot ?? HostProvider.get().globalStorageFsPath
 	}
 
 	/**
@@ -881,13 +893,18 @@ export class AssignmentManager {
 	 * 模型不可用、超时、或输出越界（给完整实现）时**一律降级**为结构模板：
 	 * 指导书是学生进入实验的第一屏，宁可是通用步骤，也不能是空文件或带答案的代码。
 	 */
-	private async buildExperimentGuide(assignment: Assignment): Promise<string> {
+	private async buildExperimentGuide(
+		assignment: Assignment,
+		/** 学生的起始代码（缺陷代码模式）：注释里就是实验要求，指导书据此组织 */
+		starterCodeFiles?: { name: string; code: string }[],
+	): Promise<string> {
 		const req: GuideRequest = {
 			assignmentTitle: assignment.title,
 			assignmentDescription: assignment.description,
 			teacherGuide: this.detailGuideText,
 			templateCode: assignment.template_code,
 			snippets: [],
+			starterCodeFiles,
 		}
 		const fallback = buildFallbackGuide(req)
 
@@ -942,10 +959,17 @@ export class AssignmentManager {
 				return { ok: false, message: `已有进行中的实验「${other}」，请先「提交实验」或「结束实验」后再开始本实验` }
 			}
 
+			// 【P2 缺陷代码模式】可见附件里 role==="starter" 的代码文件就是学生的起始代码
+			const starterPlan = await this.planStarterFilesFromAttachments(assignment)
+			for (const warning of starterPlan.warnings) {
+				Logger.warn(`[AssignmentManager] ${warning}`)
+			}
+
 			// 已建过实验目录就不再生成指导书（学生可能已经改过 GUIDE.md）
 			const dir = experimentDirFor(workspaceRoot, assignment.id)
 			const existed = Boolean(readExperimentTaskFile(dir))
-			const guideText = existed ? this.detailGuideText : await this.buildExperimentGuide(assignment)
+			const starterCodeFiles = starterPlan.files.map((file) => ({ name: file.name, code: file.content }))
+			const guideText = existed ? this.detailGuideText : await this.buildExperimentGuide(assignment, starterCodeFiles)
 
 			const res = ensureExperimentWorkspace({
 				workspaceRoot,
@@ -953,12 +977,21 @@ export class AssignmentManager {
 				templateCode: assignment.template_code,
 				assignmentTitle: assignment.title,
 				guideText,
+				starterFiles: starterPlan.files.map((file) => ({ name: file.name, content: file.content })),
+				experimentKind: starterPlan.kind,
 			})
 			if (!res.ok) {
 				return { ok: false, message: res.error ?? "创建实验目录失败" }
 			}
 
-			// 打开模板文件，让学生的注意力落在该改的文件上
+			// 参考代码只写全局缓存：绝不进学生工作区、GUIDE、日志
+			const reference = await this.cacheReferenceCode(assignment)
+			const hasReference = reference.hasReference
+			if (!hasReference && reference.referenceCount > 0) {
+				vscode.window.showInformationMessage("ℹ️ 参考代码暂不可用，答疑将按普通模式进行")
+			}
+
+			// 打开第一个起始文件（无起始代码时就是模板骨架），让学生的注意力落在该改的文件上
 			try {
 				const uri = vscode.Uri.file(res.templatePath)
 				const document = await vscode.workspace.openTextDocument(uri)
@@ -975,18 +1008,111 @@ export class AssignmentManager {
 				assignmentTitle: assignment.title,
 				language: "python",
 				template: taskFile?.template,
+				experimentKind: starterPlan.kind,
+				starterFiles: taskFile?.starterFiles,
+				hasReference,
 			})
 			this.broadcastExperimentSession(workspaceRoot)
 
-			vscode.window.showInformationMessage(
-				res.created ? `🧪 实验已开始：${assignment.title}` : `🧪 已回到实验：${assignment.title}`,
-			)
+			const notes: string[] = []
+			if (starterPlan.files.length > 0) notes.push(`起始文件 ${starterPlan.files.length} 个`)
+			if (hasReference) notes.push("参考代码已缓存")
+			const base = res.created ? `🧪 实验已开始：${assignment.title}` : `🧪 已回到实验：${assignment.title}`
+			vscode.window.showInformationMessage(notes.length > 0 ? `${base}（${notes.join("，")}）` : base)
+			if (starterPlan.files.length === 0 && !assignment.template_code) {
+				vscode.window.showWarningMessage(
+					"⚠️ 没有起始代码，也没有模板：实验目录里的模板文件只是占位骨架，请按任务要求自己实现。",
+				)
+			}
 			return { ok: true, experimentDir: res.dir }
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error)
 			vscode.window.showErrorMessage(`❌ 开始实验失败: ${msg}`)
 			return { ok: false, message: msg }
 		}
+	}
+
+	/**
+	 * 【P2 缺陷代码模式】把任务附件里 role==="starter" 的代码文件拉成起始代码计划。
+	 *
+	 * 读取失败不抛：降级成「没有起始代码」，由 startExperiment 给学生兜底提示。
+	 */
+	private async planStarterFilesFromAttachments(assignment: Assignment): Promise<StarterFilesPlan> {
+		const starters = (assignment.attachments ?? []).filter((attachment) => attachment?.role === "starter")
+		const inputs: StarterAttachmentInput[] = []
+		for (const attachment of starters) {
+			const fetched = await this.fetchAttachmentText(assignment.id, attachment.id, { maxChars: 200_000 })
+			if (!fetched.ok) {
+				Logger.warn(`[AssignmentManager] 读取起始代码「${attachment.original_name}」失败：${fetched.error}`)
+			}
+			inputs.push({
+				name: attachment.original_name,
+				role: attachment.role,
+				text: fetched.ok ? fetched.text : null,
+			})
+		}
+		return planStarterFiles({
+			attachments: inputs,
+			language: "python",
+			fallbackTemplate: assignment.template_code,
+		})
+	}
+
+	/** 拉取任务的参考代码附件元数据（仅模型可见，不进工作区）；失败返回空数组。 */
+	private async fetchReferenceAttachments(
+		assignmentId: string,
+	): Promise<{ id: number; original_name: string; file_size?: number; mime_type?: string }[]> {
+		try {
+			const url = `${this.apiBase}/api/v1/assignments/${encodeURIComponent(assignmentId)}/reference-attachments`
+			const response = await this.fetchWithRetry(url, { method: "GET" })
+			if (!response.ok) {
+				Logger.warn(`[AssignmentManager] 拉取参考代码附件失败：HTTP ${response.status}`)
+				return []
+			}
+			const result = (await response.json()) as {
+				ok?: boolean
+				data?: { id: number; original_name: string; file_size?: number; mime_type?: string }[]
+			}
+			return Array.isArray(result?.data) ? result.data : []
+		} catch (error) {
+			Logger.warn(`[AssignmentManager] 拉取参考代码附件异常：${error instanceof Error ? error.message : String(error)}`)
+			return []
+		}
+	}
+
+	/**
+	 * 【P2】把参考代码写进全局存储缓存（只给模型答疑/出题比对用）。
+	 *
+	 * 返回 hasReference 供会话文件记录；referenceCount 用来区分「没有参考代码」与「有但暂时拉不到」，
+	 * 后者要给学生一句「参考代码暂不可用」的提示，不能静默降级。
+	 */
+	private async cacheReferenceCode(
+		assignment: Assignment,
+	): Promise<{ hasReference: boolean; referenceCount: number }> {
+		const refs = await this.fetchReferenceAttachments(assignment.id)
+		if (refs.length === 0) return { hasReference: false, referenceCount: 0 }
+
+		const files: { name: string; content: string }[] = []
+		for (const ref of refs) {
+			const fetched = await this.fetchAttachmentText(assignment.id, ref.id, { maxChars: 200_000 })
+			if (fetched.ok) {
+				files.push({ name: ref.original_name, content: fetched.text })
+			} else {
+				Logger.warn(`[AssignmentManager] 读取参考代码「${ref.original_name}」失败：${fetched.error}`)
+			}
+		}
+		if (files.length === 0) return { hasReference: false, referenceCount: refs.length }
+
+		const written = writeReferenceCache({
+			storageRoot: this.storageRoot,
+			assignmentId: assignment.id,
+			files,
+		})
+		if (!written.ok) {
+			Logger.warn(`[AssignmentManager] 参考代码缓存写入失败：${written.error}`)
+			return { hasReference: false, referenceCount: refs.length }
+		}
+		return { hasReference: true, referenceCount: refs.length }
 	}
 
 	/**

@@ -28,8 +28,14 @@ export interface ExperimentSession {
 	assignmentTitle?: string
 	/** 语言（python/java/…），用于再次进入时保持模板一致 */
 	language?: string
-	/** 模板文件名（main.py/Main.java/…） */
+	/** 模板文件名（main.py/Main.java/…）；缺陷代码模式下是第一个起始文件 */
 	template?: string
+	/** 实验类型（缺陷代码模式）。旧会话文件没有该字段 → 视为 standard */
+	experimentKind?: "standard" | "defect_fix"
+	/** 起始文件名列表（只记文件名，不记内容） */
+	starterFiles?: string[]
+	/** 是否已缓存教师参考代码（只写标记，内容在全局存储） */
+	hasReference?: boolean
 	/** 开始时间（ISO 字符串） */
 	startedAt: string
 	status: "active"
@@ -42,6 +48,9 @@ export interface ExperimentSessionView {
 	assignmentTitle?: string
 	language?: string
 	template?: string
+	experimentKind?: "standard" | "defect_fix"
+	starterFiles?: string[]
+	hasReference?: boolean
 	startedAt?: string
 	/** 该会话的日志/代码根目录（绝对路径） */
 	logRoot?: string
@@ -53,6 +62,9 @@ export interface StartExperimentSessionInput {
 	assignmentTitle?: string
 	language?: string
 	template?: string
+	experimentKind?: "standard" | "defect_fix"
+	starterFiles?: string[]
+	hasReference?: boolean
 	/** 便于测试注入固定时间 */
 	now?: Date
 }
@@ -106,11 +118,24 @@ export function readActiveExperiment(workspaceRoot: string | null | undefined): 
 	const template = optionalString(body.template)
 	if (assignmentTitle === null || language === null || template === null) return null
 
+	// 新字段全部可选：改造前写入的会话文件必须照常可用
+	const experimentKind =
+		body.experimentKind === "defect_fix" || body.experimentKind === "standard" ? body.experimentKind : undefined
+	const starterFiles = Array.isArray(body.starterFiles)
+		? body.starterFiles
+				.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+				.map((item) => item.trim())
+		: undefined
+	const hasReference = typeof body.hasReference === "boolean" ? body.hasReference : undefined
+
 	return {
 		assignmentId,
 		assignmentTitle,
 		language,
 		template,
+		experimentKind,
+		starterFiles,
+		hasReference,
 		startedAt: body.startedAt.trim(),
 		status: "active",
 	}
@@ -131,6 +156,9 @@ export function startExperimentSession(input: StartExperimentSessionInput): Expe
 		assignmentTitle: input.assignmentTitle?.trim() || undefined,
 		language: input.language?.trim() || undefined,
 		template: input.template?.trim() || undefined,
+		experimentKind: input.experimentKind,
+		starterFiles: input.starterFiles?.filter((name) => Boolean(name?.trim())).map((name) => name.trim()),
+		hasReference: input.hasReference,
 		startedAt: (input.now ?? new Date()).toISOString(),
 		status: "active",
 	}
@@ -209,6 +237,9 @@ export function toExperimentSessionView(
 		assignmentTitle: session.assignmentTitle,
 		language: session.language,
 		template: session.template,
+		experimentKind: session.experimentKind,
+		starterFiles: session.starterFiles,
+		hasReference: session.hasReference,
 		startedAt: session.startedAt,
 		logRoot: experimentLogRoot(workspaceRoot, session.assignmentId),
 	}
