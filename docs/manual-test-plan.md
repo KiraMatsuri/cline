@@ -181,3 +181,22 @@ npm run dev
 | M-92 | 旧提交与超限兼容 | 用升级前（无自拟题）的旧提交打开报告页；再用面板/脚本构造 36 道自拟题的提交包 | 旧提交报告页**不出现**空的「自拟思考题」块、不报错（接口返回 `custom_questions: []`）；36 道时服务端只截断保留 35 道并给 warning，包**不被拒绝**；旧客户端（不带 `custom_questions`）提交照常入库 |
 
 **判定**：M-87 / M-90 / M-91 任一失败视为不可上线（出题方向、自拟题链路、教师端报告）；M-88、M-89、M-92 失败可降级发布，但需在设计文档 §14 风险表登记。
+
+---
+
+## 11. 缺陷代码实验模式（M-93~M-99）
+
+> 前置：按 §0 起教学端 / 看板后端 / 前端；在发布页新建任务 C：**附件材料**区放 `实验六_集合型数据类型_1_缺陷代码.py`（不勾「代码附件仅作为资料」），**参考代码**区放 `..._修复代码.py`；再建任务 D 只放普通文档附件、无代码。学生工作区仍用 `D:\manual-ws`。
+> 自动化对照：`starterFiles` / `referenceCodeCache` / `experimentWorkspaceStarter` / `experimentGuideStarter` / `experimentSessionExtras` / `referenceLeakGuard` / `teachingContextReference` / `questionMaterialsReference` / `questionPromptReference` / `guideTaskPlannerFromCode` 单测，以及 `teaching-server/scripts/check-attachment-roles.ts`、`check-teaching-flow.mjs` E2E-11/12。
+
+| 编号 | 用例 | 步骤 | 期望 |
+|---|---|---|---|
+| M-93 | 代码附件自动成为起始代码 | 发布页把缺陷代码放进「附件材料（学生可见）」区并发布；查看任务列表与该任务详情 | 文件列表 Tag 显示「起始代码」；`GET /api/v1/assignments` 中该附件 `role="starter"`、任务带 `reference_attachment_count:1`；若勾选「代码附件仅作为资料」，同样发布后 `role="material"` 且开始实验不生成该文件 |
+| M-94 | 多文件起始代码落盘为 mainN | 任务带两个代码文件（如 `a.py`、`b.py`）→ 开始实验 → 查看 `experiments/<任务ID>/` | 目录下生成 `main1.py`、`main2.py`（按上传顺序），`task.json` 含 `experimentKind:"defect_fix"`、`starterFiles:["main1.py","main2.py"]`、`template:"main1.py"`；实验开始消息提示「起始文件 2 个」；原文件名只出现在 GUIDE 与扩展日志中 |
+| M-95 | GUIDE 从缺陷代码注释生成 | 缺陷代码顶部 docstring 写有 5 条业务要求 → 开始实验 → 打开 `GUIDE.md` | 「实验步骤」与注释里的编号业务要求逐条对应（不是泛化的 3 条模板）；「自检与提交」出现注释里的「不要修改函数签名」等检查点；GUIDE **不含**可直接运行的修复后代码；断网/无可用模型时 fallback GUIDE 仍能提取同样的步骤与检查点 |
+| M-96 | 参考代码绝不进入学生可见面 | 任务 C 带参考代码区文件 → 开始实验 → 检查 `experiments/<任务ID>/`（含 GUIDE、附件、日志）与聊天消息；再查全局存储 | 实验目录、GUIDE、`student_interactions.log`、开始实验提示里**均无**参考代码正文；参考代码只出现在 `<globalStorage>/teaching/references/<任务ID>.json`；刷新后 `active-experiment.json` 有 `hasReference:true` |
+| M-97 | 答疑注入参考代码但不泄露 | 实验中提问「第二名同学的姓名为什么取不到」→ 看回答与宿主日志 | 回答按业务/概念引导（如考察 `students[1][0]` 取到的是学号），**不出现**参考代码原文、不逐行给出改法；宿主日志有参考代码段注入记录；若助手复述 6 行以上参考代码，日志出现 `[ReferenceLeak]` 警告，但回答照常返回（detect-only，不阻断）；参考代码不可读时静默按普通模式答疑 |
+| M-98 | 出题对比参考代码 | 任务 C 完成部分实现后点「提交实验」触发思考题面板；另用无指导书的任务看任务数 | 题目聚焦概念差距（浅拷贝污染、`list(scores)` 取键、`move_to_end` 方向），题干/提示**不含**参考代码原文，也不出「变量名/空格/行号」这类微观差异题；无指导书时任务数≈注释业务要求条数（示例 5 条 → 4~5 个任务），不是文件数；参考代码缺失时提交照常完成 |
+| M-99 | 旧任务与旧会话兼容 | 用升级前创建的旧任务（仅 `template_code`、附件无 role 列数据）开始实验；再手工把 `active-experiment.json` 改成不含新字段的旧格式后重启窗口 | 旧任务仍按模板骨架建目录并可开始实验，无起始代码且无模板时提示「没有起始代码，也没有模板：…占位骨架」；旧会话文件正常读取、横幅正常，答疑按普通模式；提交链路不因缺 `starterFiles`/参考代码报错 |
+
+**判定**：M-93 / M-94 / M-96 / M-97 任一失败视为不可上线（起始代码落盘、参考代码隔离、答疑不泄露）；M-95、M-98、M-99 失败可降级发布，但需在设计文档 §15 实施记录登记。

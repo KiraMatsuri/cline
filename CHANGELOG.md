@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased] — 2026-11-03
+
+### Added
+
+- **缺陷代码实验模式：起始代码规划与落盘**（新增 `src/core/teaching/starterFiles.ts`，扩展 `src/core/teaching/ExperimentWorkspace.ts`）：`planStarterFiles()` 把任务附件里 `role="starter"` 的代码按上传顺序规划成起始文件——单文件用语言模板名（`.py` → `main.py`、`.java` → `Main.java`），多文件用 `main1.ext…mainN.ext`，原文件名只进 GUIDE 与 warnings；`ensureExperimentWorkspace()` 新增 `starterFiles` / `experimentKind` / `hasReference`，起始文件与旧模板一样 `writeIfMissing`（二次进入不覆盖学生改动），`task.json` 记录 `experimentKind`、`starterFiles`、`hasReference`，旧字段保持兼容。
+- **参考代码全局缓存（仅模型可见）**（新增 `src/core/teaching/referenceCodeCache.ts`）：`writeReferenceCache()` 把教师参考代码原子写入 `<globalStorage>/teaching/references/<assignmentId>.json`（单文件 200KB、总量 40000 字截断并标注），`readReferenceCache()` 对缺失/损坏返回 `null`，`formatReferenceMaterial()` 生成带「仅模型可见」标题与文件围栏的正文；缓存**绝不**写进学生工作区、日志或 GUIDE。
+- **GUIDE 读取起始代码**（`src/core/teaching/experimentGuide.ts`）：`GuideRequest.starterCodeFiles` 让指导书生成看到「学生的起始代码（缺陷代码：代码注释里写了实验要求）」（最多 4 个文件、每文件 4000 字），system prompt 明确禁止给出修复后的代码或逐行改法；模型不可用时 `buildFallbackGuide()` 从注释确定性地抽取编号要求（→ 实验步骤）、`要求/注意/请/实现/修改` 注释（→ 检查点）与 `set/dict/copy/OrderedDict` 等概念（→ 知识点）。
+- **开始实验新链路**（`src/core/teaching/AssignmentManager.ts`）：`startExperiment()` 先拉 `role="starter"` 附件正文 → 规划起始文件 → 生成 GUIDE（带起始代码）→ 建实验目录 → 拉参考代码附件并写入缓存 → 记录会话字段 → 打开第一个起始文件；消息提示「起始文件 N 个 / 参考代码已缓存」，参考代码拉取失败只提示「参考代码暂不可用，答疑将按普通模式进行」，不阻断开始实验。
+- **答疑上下文注入参考代码**（`src/core/teaching/TeachingContext.ts`、`src/core/task/index.ts`）：`TeachingContextInput.reference` 新增「参考代码（仅模型可见）」段（1500 字配额，排在指导书/附件之后、模板与检索回忆之前），注入时实验上下文预算从 6000 提到 7500，并在实验伪代码约束后追加「只用于对照讲解、不得原样输出或逐行给改法」的硬约束；`experimentId` 为空或缓存不可读时静默跳过。
+- **参考代码泄露检测 A（detect-only）**（新增 `src/core/teaching/referenceLeakGuard.ts`）：`detectReferenceLeak()` 检测助手输出与参考代码「连续 ≥6 行非注释相同」或「连续 ≥200 字符相同」，剔注释/空行、学生自己的代码豁免；`Task.persistAssistantTurnLog` 命中时只 `Logger.warn("[ReferenceLeak] ...")` 并计数，**不修改、不阻断**助手输出，检测异常也被吞掉。
+- **出题材料对比参考代码**（`src/core/teaching/submission/questionMaterials.ts`、`QuestionPrompt.ts`、`QuestionGenerator.ts`）：`buildReferenceMaterial()` 以 4000 字预算把参考代码装配进 `QuestionMaterials.reference`（标题写明「仅模型可见，不得在题干或提示中引用、复述或照抄」），`QuestionPrompt` v3 新增同名隐藏段、system prompt 增加「据此判断学生实现与标答差距，禁止复述/贴出/逐行解释参考代码」；`QuestionGenerator` 透传 `reference`。
+- **没有指导书时用起始代码反推任务**（`src/core/teaching/submission/guideTaskPlanner.ts`）：新增 `planGuideTasksFromCode()`——模型优先从注释/docstring 抽业务要求（`source:"code-llm"`），失败退回正则（编号条目、`一、`、`要求/注意/请/实现/修改/修复` 注释，`source:"code-regex"`），注释里没有要求时按文件数各给一个粗任务；概念点由 `set/dict/copy/queue/OrderedDict` 等代码线索推断（上限 8），全程不抛错。
+- **提交链路接入起始代码与参考代码**（`src/core/teaching/AssignmentManager.ts`）：`prepareSubmission()` 在指导书正文为空时读 `task.json` 记录的起始文件反推任务，并按「缓存优先、缺失即时拉取」取参考代码正文参与出题；两者失败都只记 warning，不让提交失败。
+
+### Changed
+
+- **实验会话文件新字段**（`src/core/teaching/ExperimentSession.ts`）：`active-experiment.json` 增加可选 `experimentKind`、`starterFiles`、`hasReference`；旧会话文件（无这些字段）照常可读，非法值按缺省忽略。
+- **出题依据枚举扩展**（`src/core/teaching/submission/bundleTypes.ts`）：`QuestionBasis` 增加 `"reference"`，未知 basis 在报告端仍按原逻辑透传/忽略。
+- **开始实验的模板选择**：有起始文件时实验目录里第一个起始文件即「打开的文件」与 `task.json.template`（无起始代码时仍是语言模板骨架），`language` 由扩展名推断。
+
+### Fixed
+
+- **无起始代码且无模板时的提示**：不再静默生成占位骨架，开始实验后明确提示「没有起始代码，也没有模板：实验目录里的模板文件只是占位骨架」，避免学生误以为是题目给的代码。
 ## [Unreleased] — 2026-11-01
 
 ### Changed
