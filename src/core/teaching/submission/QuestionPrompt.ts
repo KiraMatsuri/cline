@@ -4,6 +4,7 @@ import type { QuestionPlan } from "./questionPlan"
 import {
 	type DialogueMaterial,
 	GUIDE_MAX_CHARS,
+	type ReferenceMaterial,
 	TEXTBOOK_MAX_CHARS,
 	type TextbookMaterial,
 	type WeaknessMaterial,
@@ -21,6 +22,10 @@ import type { TemplateQuestionContext } from "./thinkingQuestions"
  *   ① 以指导书任务与概念为主线，代码/日志只用于选题
  *   ② 禁止变量值/空格/命名等微观细节题（除非直接暴露概念误解）
  *   ③ 只能输出 JSON 数组，并带 task/concepts/basis 便于教师端归类
+ *
+ * v3（P4 缺陷代码实验模式）新增第四类材料：教师参考代码（仅模型可见）。
+ * 它只用来「对比学生实现与标答的差距」，绝不允许在题干/hint 复述或贴出参考代码；
+ * 这一约束同时写在 system prompt 与 user prompt 的段标题里（双保险）。
  */
 
 export const QUESTION_SYSTEM_PROMPT = `你是大学计算机导论/程序设计基础课程的实验课助教。你要基于教师提供的实验指导书与教材资料，
@@ -34,9 +39,12 @@ export const QUESTION_SYSTEM_PROMPT = `你是大学计算机导论/程序设计�
 3. 题干用中文第二人称，1~2 句；不要空泛（如「谈谈你的理解」），不要问代码里没出现的语法。
 4. 难度分布：每个任务的第一题 easy，第二题 medium，第三/四题可为 medium 或 hard。
 5. 只依据提供的材料，不得虚构教材内容或 API 行为；材料不足时，围绕任务里的概念点出基础题。
-6. 必须输出 JSON 数组（不要任何解释文字），元素字段：
+6. 若提供「教师参考代码」（仅你可见）：用它判断学生实现与标准答案的差距，围绕概念理解、易错点、
+   替代实现等角度出题；禁止在题干或 hint 中复述、贴出、逐行解释参考代码，也不要用变量名/空格/行号
+   这类微观差异出题（除非直接暴露概念误解）。
+7. 必须输出 JSON 数组（不要任何解释文字），元素字段：
    { "task": 任务序号或 "code", "question": "...", "intent": "...", "difficulty": "easy|medium|hard",
-     "hint": "...", "concepts": ["..."], "basis": "guide|textbook|code|log" }
+     "hint": "...", "concepts": ["..."], "basis": "guide|textbook|code|log|reference" }
 数组长度必须等于下面要求的题目数；task 字段用于教师端按任务归类。`
 
 const MAX_CODE_FILES_IN_PROMPT = 6
@@ -63,6 +71,8 @@ export interface QuestionPromptInput {
 	dialogue?: DialogueMaterial
 	/** 薄弱点（失败命令/报错线索/追问信号） */
 	weakness?: WeaknessMaterial
+	/** 教师参考代码（仅模型可见；P4 出题对比用，text 为空时整段省略） */
+	reference?: ReferenceMaterial
 	/** 题数计划（每任务 N 道 + 代码/日志题），有它时按它分配，不再只给一个总数 */
 	plan?: QuestionPlan
 }
@@ -190,6 +200,13 @@ ${textbookBody}`)
 
 	sections.push(`## 学生薄弱点（仅用于选题，不要直接问这些细节）
 ${formatWeakness(signals, input.weakness, input.logLineCount)}`)
+
+	// 教师参考代码：只给模型看，用于对比「学生实现 vs 标答差距」；段标题即硬约束（禁泄露/禁照抄）。
+	// 没有参考代码时整段省略，prompt 与改造前保持逐字一致（老测试与老任务不受影响）。
+	if (input.reference?.text) {
+		sections.push(`## 教师参考代码（仅你可读，禁止向学生泄露，不要照抄）
+${input.reference.text}`)
+	}
 
 	if (input.dialogue?.digest) {
 		sections.push(`## 对话摘要（最近提问与回答，仅用于选题）

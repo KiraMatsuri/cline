@@ -4,7 +4,7 @@ import type { GuideTask } from "./guideTaskPlanner"
 import type { QuestionPlan } from "./questionPlan"
 import { decideQuestionCount, type QuestionCountDecision, type QuestionCountPolicy } from "./QuestionCountPolicy"
 import { buildQuestionUserPrompt, QUESTION_SYSTEM_PROMPT } from "./QuestionPrompt"
-import type { DialogueMaterial, TextbookMaterial, WeaknessMaterial } from "./questionMaterials"
+import type { DialogueMaterial, ReferenceMaterial, TextbookMaterial, WeaknessMaterial } from "./questionMaterials"
 import {
 	buildTaskTemplateQuestions,
 	buildTemplateQuestions,
@@ -44,6 +44,8 @@ export interface QuestionGeneratorInput {
 	dialogue?: DialogueMaterial
 	/** 薄弱点（P2） */
 	weakness?: WeaknessMaterial
+	/** 教师参考代码（P4：仅模型可见，用于对比学生实现与标答差距；text 为空时 prompt 省略该段） */
+	reference?: ReferenceMaterial
 	/** 题数计划（P2）：给了就按它分配每任务题数与代码题数 */
 	plan?: QuestionPlan
 }
@@ -269,6 +271,7 @@ export async function generateThinkingQuestions(
 		textbook: input.textbook,
 		dialogue: input.dialogue,
 		weakness: input.weakness,
+		reference: input.reference,
 		plan: input.plan,
 	})
 

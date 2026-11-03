@@ -435,3 +435,244 @@ export async function planGuideTasks(
 	if (cacheTtlMs > 0) planCache.set(cacheKey, { at: now(), plan: clonePlan(plan) })
 	return plan
 }
+
+// ============================================================================
+//  缺陷代码模式：从起始代码的注释反推任务（P4 / 设计 §8.2）
+// ============================================================================
+//
+// 缺陷代码实验通常没有指导书：实验要求在代码注释里（docstring 的编号条目、
+// 「要求/注意/请/实现/修改」开头的注释、函数上方的说明）。这里与 planGuideTasks
+// 同样的两层策略——模型优先、正则兜底——但读的是代码而不是指导书。
+// 关键边界：只读起始代码（学生可见）；教师参考代码不参与任务解析（见 §8.1），
+// 否则模型会把标答里的实现写成「任务」泄露给学生。
+
+export type CodeGuidePlanSource = "code-llm" | "code-regex" | "none"
+
+export interface CodeGuidePlan {
+	tasks: GuideTask[]
+	source: CodeGuidePlanSource
+	reason?: string
+}
+
+export interface PlanGuideTasksFromCodeInput {
+	/** 起始代码（学生可见）：name 只用于提示里区分文件，不进任务标题 */
+	codeFiles: Array<{ name: string; content: string }>
+	callLLM?: (system: string, user: string) => Promise<string>
+	/** 任务数上限，默认 8 */
+	maxTasks?: number
+	/** LLM 超时，默认 20000ms */
+	timeoutMs?: number
+}
+
+/** 起始代码进任务解析 prompt 的总上限：注释通常在文件头，没必要整份塞进去 */
+export const CODE_TEXT_MAX_CHARS = 12000
+/** 单个起始文件进 prompt 的上限 */
+export const CODE_FILE_MAX_CHARS = 6000
+export const CODE_REQUIREMENT_MAX_CHARS = 600
+export const CODE_TASK_TITLE_MAX_CHARS = 60
+/** 从注释反推的任务上限：与指导书解析保持一致 */
+export const MAX_CODE_TASKS = MAX_GUIDE_TASKS
+
+export const CODE_TASK_SYSTEM_PROMPT =
+	"你是实验教学助理。下面是一份「缺陷代码」实验的起始代码：学生要完成什么写在代码注释或 docstring 里，而当前实现是错的。" +
+	"请从注释中解析出学生需要完成的任务，只输出 JSON，不要 Markdown 代码围栏、不要任何解释：" +
+	'{"tasks":[{"title":"任务标题","requirement":"任务要求原文","concepts":["涉及的概念或 API"],"difficulty":"easy|medium|hard"}]}' +
+	"。要求：只依据注释与代码结构，不要臆造注释里没有的要求；不要给出修复后的代码或改法；" +
+	"title 简短可读；requirement 尽量保留注释原文；concepts 用教材里的术语或 API 名；difficulty 只能是 easy/medium/hard。"
+
+/** 注释里「要求」开头的行：缺陷代码的常见写法（# 要求：... / // 注意：...） */
+const CODE_COMMENT_REQUIREMENT = /^(?:要求|注意|请|实现|修改|修复)\s*[:：]?\s*(.+)$/
+/** 注释/docstring 里的编号条目：1. / 1) / （1） / 一、 */
+const CODE_NUMBERED_ITEM = /^(?:\d+\s*[.、)）]|[（(]\s*\d+\s*[)）]|[一二三四五六七八九十]+\s*[、.])\s*(.+)$/
+/** 代码里能直接看出的考点（set/dict/copy/queue 等），与指导书词典互补 */
+const CODE_CONCEPT_HINTS: Array<{ name: string; pattern: RegExp }> = [
+	{ name: "set", pattern: /\bset\b/i },
+	{ name: "dict", pattern: /\bdict\b/i },
+	{ name: "list", pattern: /\blist\b/i },
+	{ name: "tuple", pattern: /\btuple\b/i },
+	{ name: "copy", pattern: /\bcopy\b|深拷贝|浅拷贝/i },
+	{ name: "queue", pattern: /\bqueue\b|deque|队列/i },
+	{ name: "OrderedDict", pattern: /OrderedDict/i },
+	{ name: "sort", pattern: /\bsort(?:ed)?\b/i },
+	{ name: "说明", pattern: /说明|解释/ },
+]
+
+/** 剥掉行首注释符号，保留注释内容；整行不是注释返回 null */
+function commentContentOf(line: string): string | null {
+	const match = line.match(/^\s*(?:#|\/\/|\/\*|\*|--|;)\s?(.*)$/)
+	return match ? match[1] : null
+}
+
+/**
+ * 抽出代码里的注释文本（含 docstring）。
+ *
+ * 不用 AST：起始代码语言不固定（py/java/c/js），而且注释就是实验要求，
+ * 用「行首注释符 + 三引号块」足够覆盖真实作业；宁可少抓，也不要从代码正文里
+ * 猜要求（把实现当要求会直接泄露答案）。
+ */
+function extractCommentText(content: string): string[] {
+	const lines = String(content ?? "").split(/\r?\n/)
+	const out: string[] = []
+	let docQuote = ""
+	for (const raw of lines) {
+		const trimmed = raw.trim()
+		if (docQuote) {
+			if (trimmed.includes(docQuote)) {
+				const head = trimmed.slice(0, trimmed.indexOf(docQuote)).trim()
+				if (head) out.push(head)
+				docQuote = ""
+			} else if (trimmed) {
+				out.push(trimmed)
+			}
+			continue
+		}
+		const docStart = trimmed.match(/^("""|''')/)
+		if (docStart) {
+			const quote = docStart[1]
+			const rest = trimmed.slice(quote.length)
+			const closes = rest.split(quote).length > 1
+			const body = closes ? rest.split(quote)[0].trim() : rest.trim()
+			if (body) out.push(body)
+			if (!closes) docQuote = quote
+			continue
+		}
+		const comment = commentContentOf(raw)
+		if (comment !== null) out.push(comment.trim())
+	}
+	return out.filter((line) => line.length > 0)
+}
+
+function codeConcepts(text: string): string[] {
+	const found: string[] = []
+	for (const entry of CODE_CONCEPT_HINTS) {
+		if (found.includes(entry.name)) continue
+		if (entry.pattern.test(text)) found.push(entry.name)
+	}
+	for (const concept of extractConcepts(text)) {
+		if (found.length >= MAX_TASK_LIST_ITEMS) break
+		if (!found.includes(concept)) found.push(concept)
+	}
+	return found.slice(0, MAX_TASK_LIST_ITEMS)
+}
+
+/** 从注释行里挑出「任务要点」：编号条目优先，其次「要求/注意/请/实现/修改/修复」开头 */
+function pickCodeRequirements(comments: string[]): string[] {
+	const requirements: string[] = []
+	for (const raw of comments) {
+		const line = raw.trim()
+		if (!line) continue
+		const numbered = line.match(CODE_NUMBERED_ITEM)
+		const hinted = line.match(CODE_COMMENT_REQUIREMENT)
+		const text = (numbered?.[1] ?? hinted?.[1] ?? "").trim()
+		// 编号条目可能带「要求：」前缀，再剥一层，避免任务标题里出现「要求：」
+		const cleaned = text.replace(/^(?:要求|注意|请|实现|修改|修复)\s*[:：]?\s*/, "").trim()
+		if (!cleaned) continue
+		if (requirements.includes(cleaned)) continue
+		requirements.push(cleaned)
+	}
+	return requirements
+}
+
+function parseCodeTasksByRegex(codeFiles: Array<{ name: string; content: string }>): GuideTask[] {
+	const requirements: string[] = []
+	for (const file of codeFiles) {
+		if (!file || typeof file.content !== "string") continue
+		requirements.push(...pickCodeRequirements(extractCommentText(file.content)))
+	}
+	const tasks: GuideTask[] = []
+	requirements.slice(0, MAX_CODE_TASKS).forEach((requirement, position) => {
+		const index = position + 1
+		const clipped = requirement.slice(0, CODE_REQUIREMENT_MAX_CHARS)
+		tasks.push({
+			index,
+			title: clipText(clipped, CODE_TASK_TITLE_MAX_CHARS),
+			requirement: clipped,
+			concepts: codeConcepts(clipped),
+			readingRefs: [],
+			estimatedDifficulty: guessDifficulty(index, clipped),
+		})
+	})
+	return tasks
+}
+
+/** 注释里没有任何可读要求时，按文件数给出「实现该文件里的业务要求」的粗任务，仍比没有任务好 */
+function parseTasksByFiles(codeFiles: Array<{ name: string; content: string }>): GuideTask[] {
+	const usable = codeFiles.filter((file) => file && typeof file.content === "string" && file.content.trim().length > 0)
+	const tasks: GuideTask[] = []
+	usable.slice(0, MAX_CODE_TASKS).forEach((file, position) => {
+		const index = position + 1
+		const comments = extractCommentText(file.content).join("\n").slice(0, CODE_REQUIREMENT_MAX_CHARS)
+		const name = clipText(file.name, 60) || `文件${index}`
+		tasks.push({
+			index,
+			title: clipText(`完成 ${name} 中的业务要求`, CODE_TASK_TITLE_MAX_CHARS + 20),
+			requirement: comments,
+			concepts: codeConcepts(file.content),
+			readingRefs: [],
+			estimatedDifficulty: guessDifficulty(index, comments),
+		})
+	})
+	return tasks
+}
+
+function buildCodeUserPrompt(codeFiles: Array<{ name: string; content: string }>): string {
+	const parts: string[] = []
+	let used = 0
+	for (const file of codeFiles) {
+		if (used >= CODE_TEXT_MAX_CHARS) break
+		const body = String(file.content ?? "").slice(0, Math.min(CODE_FILE_MAX_CHARS, CODE_TEXT_MAX_CHARS - used))
+		used += body.length
+		parts.push(`### ${file.name}\n\`\`\`\n${body}\n\`\`\``)
+	}
+	return "请解析下面这份起始代码里的实验要求，只输出 JSON：\n\n" + parts.join("\n\n")
+}
+
+/**
+ * 从起始代码反推实验任务（缺陷代码模式，设计 §8.2）。
+ *
+ * 模型优先；模型不可用/解析为空时用注释正则兜底；两者都拿不到要求就按文件数
+ * 各给一个粗任务。**本函数不抛错**：拿不到任务时返回 source:"none"，出题链路
+ * 据此退回旧策略，绝不阻断提交。
+ */
+export async function planGuideTasksFromCode(input: PlanGuideTasksFromCodeInput): Promise<CodeGuidePlan> {
+	const files = (input?.codeFiles ?? []).filter(
+		(file) => file && typeof file.content === "string" && file.content.trim().length > 0,
+	)
+	if (files.length === 0) return { tasks: [], source: "none", reason: "没有可读的起始代码" }
+
+	const maxTasks = Math.max(1, input.maxTasks ?? MAX_CODE_TASKS)
+	const timeoutMs = Math.max(1, input.timeoutMs ?? DEFAULT_GUIDE_PLAN_TIMEOUT_MS)
+
+	let llmFailure = ""
+	if (typeof input.callLLM === "function") {
+		try {
+			const raw = await withTimeout(input.callLLM(CODE_TASK_SYSTEM_PROMPT, buildCodeUserPrompt(files)), timeoutMs)
+			const tasks = parseLlmTasks(raw, maxTasks)
+			if (tasks.length > 0) return { tasks, source: "code-llm" }
+			llmFailure = "模型未返回可解析的任务列表"
+		} catch (error) {
+			llmFailure = errorMessage(error)
+		}
+	}
+
+	const fromComments = parseCodeTasksByRegex(files).slice(0, maxTasks)
+	if (fromComments.length > 0) {
+		const reason = llmFailure ? "LLM 解析失败（" + llmFailure + "），已改用注释正则解析" : undefined
+		return { tasks: fromComments, source: "code-regex", reason }
+	}
+
+	const byFiles = parseTasksByFiles(files).slice(0, maxTasks)
+	if (byFiles.length > 0) {
+		const reason = llmFailure
+			? "LLM 解析失败（" + llmFailure + "），注释里没有可读要求，已按文件数分组"
+			: "注释里没有可读要求，已按文件数分组"
+		return { tasks: byFiles, source: "code-regex", reason }
+	}
+
+	return {
+		tasks: [],
+		source: "none",
+		reason: llmFailure ? "LLM 解析失败（" + llmFailure + "），且起始代码里没有可读要求" : "起始代码里没有可读要求",
+	}
+}
+

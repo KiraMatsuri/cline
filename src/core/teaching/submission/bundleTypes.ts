@@ -50,8 +50,12 @@ export const BUNDLE_LIMITS = {
 
 export type QuestionDifficulty = "easy" | "medium" | "hard"
 export type QuestionSource = "llm" | "template"
-/** 题目主要依据哪类材料（v2 新增，教师端按此解释「为什么问这个」） */
-export type QuestionBasis = "guide" | "textbook" | "code" | "log"
+/**
+ * 题目主要依据哪类材料（v2 新增，教师端按此解释「为什么问这个」）。
+ * reference = 教师参考代码（仅模型可见）：P4 用于「学生实现 vs 标答差距」类题目。
+ * 报告端对未知 basis 必须原样忽略（不崩、不隐藏题目）。
+ */
+export type QuestionBasis = "guide" | "textbook" | "code" | "log" | "reference"
 
 /** 思考题（seq 从 1 开始，答案按 seq 对齐） */
 export interface BundleQuestion {

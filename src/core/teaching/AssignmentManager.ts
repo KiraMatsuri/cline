@@ -55,7 +55,7 @@ import {
 import type { QuestionCountPolicy } from "./submission/QuestionCountPolicy"
 import { generateThinkingQuestions } from "./submission/QuestionGenerator"
 import { describeLLMFailure, isAuthFailure, resolveQuestionLLMTargets } from "./submission/questionLLM"
-import { type GuideTask, planGuideTasks } from "./submission/guideTaskPlanner"
+import { type GuideTask, planGuideTasks, planGuideTasksFromCode } from "./submission/guideTaskPlanner"
 import {
 	assembleQuestionMaterials,
 	buildTextbookQueries,
@@ -109,7 +109,7 @@ import {
 	validateGuide,
 } from "./experimentGuide"
 import { HostProvider } from "@hosts/host-provider"
-import { writeReferenceCache } from "./referenceCodeCache"
+import { readReferenceCache, writeReferenceCache } from "./referenceCodeCache"
 import { planStarterFiles, type StarterAttachmentInput, type StarterFilesPlan } from "./starterFiles"
 
 // ============================================================================
@@ -1116,6 +1116,76 @@ export class AssignmentManager {
 	}
 
 	/**
+	 * 【P4】读起始代码（学生可见）：任务文件里记录的 starterFiles 列表 → 工作区正文。
+	 *
+	 * 缺陷代码模式没有指导书，实验要求写在注释里；这里只读起始文件，不读参考代码。
+	 * 文件被学生删掉/改名读不到时跳过（warn），不阻断出题。
+	 */
+	private readStarterCodeFiles(sourceRoot: string): { name: string; content: string }[] {
+		const files: { name: string; content: string }[] = []
+		try {
+			const taskFile = readExperimentTaskFile(sourceRoot)
+			const names = taskFile?.starterFiles ?? []
+			for (const name of names.slice(0, 8)) {
+				const target = path.join(sourceRoot, path.basename(name))
+				try {
+					files.push({ name: path.basename(name), content: fs.readFileSync(target, "utf8") })
+				} catch (error) {
+					Logger.warn(
+						"[AssignmentManager] 读取起始代码失败，出题时跳过：" +
+							name +
+							"（" +
+							(error instanceof Error ? error.message : String(error)) +
+							"）",
+					)
+				}
+			}
+		} catch (error) {
+			Logger.warn("[AssignmentManager] 读取起始代码列表失败，出题时不使用注释反推任务", error as Error)
+		}
+		return files
+	}
+
+	/**
+	 * 【P4】取教师参考代码正文（仅模型可见）：缓存优先，缺失时即时拉一次。
+	 *
+	 * 缓存缺失的常见场景：开始实验时后端不可用（此时只有 warning），或学生换了机器。
+	 * 全失败返回 undefined（出题侧据此整段省略），不抛错。
+	 */
+	private async loadReferenceFilesForQuestions(
+		assignmentId: string,
+	): Promise<{ name: string; content: string }[] | undefined> {
+		try {
+			const cached = readReferenceCache(this.storageRoot, assignmentId)
+			if (cached && cached.files.length > 0) {
+				return cached.files.map((file) => ({ name: file.name, content: file.content }))
+			}
+		} catch (error) {
+			Logger.warn("[AssignmentManager] 读取参考代码缓存失败，尝试即时拉取", error as Error)
+		}
+
+		const refs = await this.fetchReferenceAttachments(assignmentId)
+		if (refs.length === 0) return undefined
+		const files: { name: string; content: string }[] = []
+		for (const ref of refs) {
+			const fetched = await this.fetchAttachmentText(assignmentId, ref.id, { maxChars: 200_000 })
+			if (fetched.ok) {
+				files.push({ name: ref.original_name, content: fetched.text })
+			} else {
+				Logger.warn("[AssignmentManager] 即时读取参考代码失败：" + ref.original_name + "（" + fetched.error + "）")
+			}
+		}
+		if (files.length === 0) {
+			Logger.warn("[AssignmentManager] 参考代码全部读取失败，本次出题不使用参考代码")
+			return undefined
+		}
+		// 顺手补一次缓存：下次答疑/出题就不用再拉
+		const written = writeReferenceCache({ storageRoot: this.storageRoot, assignmentId, files })
+		if (!written.ok) Logger.warn("[AssignmentManager] 参考代码回填缓存失败：" + written.error)
+		return files
+	}
+
+	/**
 	 * 读取出题相关配置（`teaching.thinkingQuestionAuto` / `teaching.thinkingQuestionCount`）。
 	 * 配置缺失时按裁定 R1 的默认值：开启自适应、默认 3 题。
 	 */
@@ -1351,6 +1421,31 @@ export class AssignmentManager {
 				Logger.warn("[AssignmentManager] 指导书任务解析失败，出题退回旧策略", error as Error)
 			}
 
+			// ④''''' 缺陷代码模式：没有指导书正文时，说明实验要求写在起始代码的注释里（设计 §8.2）。
+			// 只读起始代码（学生可见）；教师参考代码不参与任务解析，否则标答会被写成「任务」泄露给学生。
+			// 解析失败/没有起始代码都只是「没有任务」，出题退回旧策略，绝不阻断提交。
+			if (guideTasks.length === 0 && guideText.trim().length === 0) {
+				const starterCodeFiles = this.readStarterCodeFiles(sourceRoot)
+				if (starterCodeFiles.length > 0) {
+					try {
+						const codePlan = await planGuideTasksFromCode({
+							codeFiles: starterCodeFiles,
+							callLLM: questionLLM?.complete,
+						})
+						guideTasks = codePlan.tasks
+						Logger.log(
+							"[AssignmentManager] 起始代码任务反推：来源=" +
+								codePlan.source +
+								" 任务数=" +
+								guideTasks.length +
+								(codePlan.reason ? " 原因=" + codePlan.reason : ""),
+						)
+					} catch (error) {
+						Logger.warn("[AssignmentManager] 起始代码任务反推失败，出题退回旧策略", error as Error)
+					}
+				}
+			}
+
 			let textbook: TextbookMaterial[] = []
 			let textbookQueryCount = 0
 			try {
@@ -1370,6 +1465,15 @@ export class AssignmentManager {
 				Logger.warn("[AssignmentManager] 教材召回失败，本次出题不使用教材片段", error as Error)
 			}
 
+			// ④'''''' 教师参考代码（仅模型可见）：优先读全局缓存，缺失时按需即时拉一次（设计 §8.1）。
+			// 取不到只是少一类出题材料（面板 warning），不让提交失败。
+			let referenceFiles: { name: string; content: string }[] | undefined
+			try {
+				referenceFiles = await this.loadReferenceFilesForQuestions(assignment.id)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 读取教师参考代码失败，本次出题不使用参考代码", error as Error)
+			}
+
 			// 对话摘要与薄弱点都来自日志切片（已脱敏），装配失败也只是少一类材料
 			const materials = assembleQuestionMaterials({
 				guide,
@@ -1377,6 +1481,7 @@ export class AssignmentManager {
 				logBuffer: log.buffer,
 				runTraces,
 				codeFiles: codeFiles.map((file) => ({ relPath: file.relPath, content: file.buffer.toString("utf8") })),
+				referenceFiles,
 			})
 			if (materials.meta.warnings.length > 0) {
 				Logger.warn(`[AssignmentManager] 出题材料告警：${materials.meta.warnings.join("；")}`)
@@ -1414,6 +1519,7 @@ export class AssignmentManager {
 					guideText,
 					tasks: guideTasks,
 					textbook: materials.textbook,
+					reference: materials.reference,
 					dialogue: materials.dialogue,
 					weakness: materials.weakness,
 					plan: questionPlan,

@@ -36,6 +36,15 @@ export const WEAKNESS_MAX_ITEMS = 6
 /** 教材片段总预算（每段 800 字由语料侧截断，这里再兜一层总量） */
 export const TEXTBOOK_MAX_CHARS = 6000
 
+/**
+ * 教师参考代码进出题 prompt 的总上限。
+ * 比答疑侧（1500）宽：出题要能看出标答思路，才能判断「学生实现和标答差在哪」；
+ * 但仍远小于常见答案文件，超出只截断（warnings 里留痕），绝不阻断出题。
+ */
+export const REFERENCE_MAX_CHARS = 4000
+/** 参考代码段标题：明确「仅模型可见」，防止模型把内容抄进题干 */
+export const REFERENCE_MATERIAL_HEADER = "教师参考代码（仅模型可见，不得在题干或提示中引用、复述或照抄）"
+
 export type GuideSource = "description" | "attachment" | "mixed" | "none"
 
 /** 指导书正文（P2 会把教材/对话/薄弱点挂到 QuestionMaterials 上，这里先定好形状） */
@@ -90,6 +99,51 @@ export interface TextbookMaterial {
 	sourceChunkId: string
 }
 
+/** 教师参考代码（仅模型可见）：出题时用于对比学生实现与标答的差距 */
+export interface ReferenceMaterial {
+	/** 已格式化的正文（含标题与文件名围栏）；无参考代码时为空串 */
+	text: string
+	/** 参与装配的文件名（仅日志/面板排障用，不进题干） */
+	files: string[]
+	chars: number
+	warnings: string[]
+}
+
+/**
+ * 装配参考代码正文（纯函数）。
+ *
+ * 设计 §8.1：总字数上限 REFERENCE_MAX_CHARS，超出截断并记 warning；
+ * 空正文文件跳过（后端已按代码扩展名过滤，这里是最后一道保险）。
+ */
+export function buildReferenceMaterial(
+	files: Array<{ name: string; content: string }> | undefined,
+): ReferenceMaterial {
+	const warnings: string[] = []
+	const names: string[] = []
+	const parts: string[] = [REFERENCE_MATERIAL_HEADER]
+	for (const file of files ?? []) {
+		if (!file) continue
+		const name = typeof file.name === "string" ? file.name.trim() : ""
+		const content = typeof file.content === "string" ? file.content.trim() : ""
+		if (!content) {
+			warnings.push(`参考代码「${name || "未命名"}」内容为空，已跳过`)
+			continue
+		}
+		names.push(name || `参考代码${names.length + 1}`)
+		parts.push(`【${name || `参考代码${names.length}`}】\n\`\`\`\n${content}\n\`\`\``)
+	}
+	if (names.length === 0) {
+		return { text: "", files: [], chars: 0, warnings }
+	}
+
+	let text = parts.join("\n\n")
+	if (text.length > REFERENCE_MAX_CHARS) {
+		text = `${text.slice(0, REFERENCE_MAX_CHARS)}\n…（已截断）`
+		warnings.push(`参考代码超过 ${REFERENCE_MAX_CHARS} 字，已截断`)
+	}
+	return { text, files: names, chars: text.length, warnings }
+}
+
 /** 对话摘要：只保留「学生问了什么、助手最后说了什么」，不含路径与环境变量 */
 export interface DialogueMaterial {
 	digest: string
@@ -111,11 +165,14 @@ export interface WeaknessMaterial {
 export interface QuestionMaterials {
 	guide: GuideMaterial
 	textbook: TextbookMaterial[]
+	/** 教师参考代码（仅模型可见；P4 出题对比用） */
+	reference: ReferenceMaterial
 	dialogue: DialogueMaterial
 	weakness: WeaknessMaterial
 	meta: {
 		guideChars: number
 		textbookChars: number
+		referenceChars: number
 		dialogueChars: number
 		codeChars: number
 		tracesCount: number
@@ -419,6 +476,8 @@ export interface AssembleQuestionMaterialsInput {
 	logBuffer: Buffer | null
 	runTraces?: QuestionRunTrace[]
 	codeFiles?: QuestionCodeFile[]
+	/** 教师参考代码（仅模型可见）：由 AssignmentManager 从缓存或接口取正文后传入 */
+	referenceFiles?: Array<{ name: string; content: string }>
 }
 
 /**
@@ -432,6 +491,7 @@ export function assembleQuestionMaterials(input: AssembleQuestionMaterialsInput)
 	const runTraces = input.runTraces ?? []
 	const dialogue = buildDialogueMaterial(input.logBuffer)
 	const weakness = buildWeaknessMaterial({ runTraces, logBuffer: input.logBuffer })
+	const reference = buildReferenceMaterial(input.referenceFiles)
 
 	const textbook: TextbookMaterial[] = []
 	let textbookChars = 0
@@ -447,6 +507,7 @@ export function assembleQuestionMaterials(input: AssembleQuestionMaterialsInput)
 	const sources: string[] = []
 	if (input.guide.text) sources.push(`guide:${input.guide.source}`)
 	if (textbook.length > 0) sources.push(`textbook:${textbook.length}`)
+	if (reference.text) sources.push(`reference:${reference.files.length}`)
 	if (dialogue.digest) sources.push("dialogue")
 	if (weakness.failedCommands.length + weakness.errorHints.length + weakness.struggleSignals.length > 0) {
 		sources.push("weakness")
@@ -457,16 +518,18 @@ export function assembleQuestionMaterials(input: AssembleQuestionMaterialsInput)
 	return {
 		guide: input.guide,
 		textbook,
+		reference,
 		dialogue,
 		weakness,
 		meta: {
 			guideChars: input.guide.text.length,
 			textbookChars,
+			referenceChars: reference.chars,
 			dialogueChars: dialogue.digest.length,
 			codeChars,
 			tracesCount: runTraces.length,
 			sources,
-			warnings: [...input.guide.warnings],
+			warnings: [...input.guide.warnings, ...reference.warnings],
 		},
 	}
 }
