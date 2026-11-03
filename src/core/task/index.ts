@@ -93,9 +93,12 @@ import { activeExperimentPath } from "@/core/teaching/ExperimentSession"
 import {
 	assembleTeachingContext,
 	experimentPseudoCodePromptSection,
+	experimentReferenceConstraintSection,
 	freeModeReleasePromptSection,
 	type TeachingContextResult,
 } from "@/core/teaching/TeachingContext"
+import { detectReferenceLeak } from "@/core/teaching/referenceLeakGuard"
+import { formatReferenceMaterial, readReferenceCache } from "@/core/teaching/referenceCodeCache"
 import { classifyAssistantTurn, classifyStudentMessage } from "@/core/teaching/behavior/behaviorClassify"
 import {
 	attachDemandCount,
@@ -999,6 +1002,8 @@ export class Task {
 	private teachingDemandCount = 0
 	/** 【P1-6】是否已从任务目录读回计数（恢复会话不重置） */
 	private teachingDemandLoaded = false
+	/** 【P3】参考代码泄露命中次数（A 方案：仅本地计数与日志，不修改模型输出） */
+	private referenceLeakCount = 0
 
 	/**
 	 * 设置全局代码编辑追踪器（由 extension.ts 在激活时调用）
@@ -1185,10 +1190,22 @@ export class Task {
 		if (ctx.mode === "experiment") {
 			const experimentDir = ctx.logRoot
 			const attachments = readExperimentAttachments(experimentDir).map((item) => `【${item.file}】\n${item.text}`)
+			// 【P3】教师参考代码只进模型上下文：从全局存储缓存读取，缺失/损坏/读取失败一律静默降级
+			// （参考代码是增强项，不是实验开始的前置条件，不能因此让答疑报错）。
+			let referenceText: string | null = null
+			if (ctx.experimentId) {
+				try {
+					const cache = readReferenceCache(HostProvider.get().globalStorageFsPath, ctx.experimentId)
+					referenceText = cache ? formatReferenceMaterial(cache) : null
+				} catch (error) {
+					Logger.warn("[TeachingReference] 读取参考代码缓存失败，按普通模式答疑:", error)
+				}
+			}
 			const result = assembleTeachingContext({
 				mode: "experiment",
 				guide: readExperimentGuide(experimentDir),
 				attachments,
+				reference: referenceText,
 				template: readExperimentTemplate(experimentDir),
 				recall,
 			})
@@ -1649,6 +1666,29 @@ export class Task {
 				}
 			} catch {
 				// 可见化失败不影响主流程
+			}
+
+			// 【P3 · A 方案 detect-only】参考代码泄露检测：命中只记日志与本地计数，
+			// **不修改模型输出、不阻断本轮回复**（B 方案缓冲替换留待后续评估）。
+			// 检测失败同样只告警：它只是审计项，绝不能影响正常答疑。
+			try {
+				const leakContext = this.getTeachingSessionContext()
+				if (leakContext.mode === "experiment" && leakContext.experimentId) {
+					const cache = readReferenceCache(HostProvider.get().globalStorageFsPath, leakContext.experimentId)
+					if (cache && cache.files.length > 0) {
+						const referenceText = cache.files.map((file) => file.content).join("\n")
+						const studentCode = readExperimentTemplate(leakContext.logRoot) ?? ""
+						const leak = detectReferenceLeak(assistantText, referenceText, { studentCode })
+						if (leak.leaked) {
+							this.referenceLeakCount += 1
+							Logger.warn(
+								`[ReferenceLeak] 助手输出疑似泄露教师参考代码 (taskId=${this.taskId}, hits=${this.referenceLeakCount}, evidence=${leak.evidence ?? ""})`,
+							)
+						}
+					}
+				}
+			} catch (error) {
+				Logger.warn("[ReferenceLeak] 泄露检测失败（已忽略）:", error)
 			}
 
 			// 组装日志对象
@@ -2822,6 +2862,8 @@ export class Task {
 		// - 索引只含元数据（周 + 标题），避免旧的 16k 截断问题
 		// - 认知边界约束必须保留：它是 L2 防线（检索边界拦不住"凭通用知识超纲作答"）
 		let systemPromptFinal = systemPrompt
+		/** 【P3】本轮教学上下文是否真的注入了教师参考代码（决定是否追加「不可泄露」硬约束） */
+		let referenceInjected = false
 		try {
 			const llmWiki = LLMWikiService.getInstance()
 			// 若缓存为空，同步拉取（<=3s 超时）
@@ -2853,6 +2895,7 @@ export class Task {
 			const recall = await this.buildWikiRecall(llmWiki)
 			// 【P1-5】按会话模式装配教学上下文：自由=索引+检索；实验=指导/附件/模板+检索
 			const teachingContext = await this.buildTeachingContext(ragContext, recall)
+			referenceInjected = teachingContext.sections.some((section) => section.name === "reference")
 			systemPromptFinal = systemPrompt + "\n\n" + teachingContext.prompt
 			Logger.log(
 				`[Task] 教学上下文已注入 (mode=${this.getTeachingSessionContext().mode}, sections=${teachingContext.sections
@@ -2960,6 +3003,13 @@ export class Task {
 			} else if (shouldOfferPseudo(ladderContext)) {
 				systemPromptFinal = systemPromptFinal + "\n\n" + experimentPseudoCodePromptSection()
 				Logger.log(`[Task] 实验模式放行伪代码 (demandCount=${ladderContext.demandCount ?? 0})`)
+			}
+
+			// 【P3】实验模式注入了教师参考代码时，追加「不可展示/复述/暗示」硬约束。
+			// 与阶梯放行不冲突：约束只禁止泄露参考代码本身，不禁止给思路/伪代码。
+			if (referenceInjected) {
+				systemPromptFinal = systemPromptFinal + "\n\n" + experimentReferenceConstraintSection()
+				Logger.log(`[Task] 已注入参考代码使用约束 (taskId=${this.taskId})`)
 			}
 
 			const injected = appendEphemeralIntervention(systemPromptFinal, this.pendingInterventionText)
