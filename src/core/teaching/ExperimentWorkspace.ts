@@ -101,6 +101,12 @@ export interface EnsureExperimentInput {
 	assignmentTitle?: string
 	/** 已生成的实验指导（P1-4）；缺省时写占位说明 */
 	guideText?: string
+	/** 起始代码文件（缺陷代码模式）：逐个写入实验目录，存在即跳过 */
+	starterFiles?: { name: string; content: string }[]
+	/** 实验类型：defect_fix = 起始代码是待修复的缺陷代码 */
+	experimentKind?: "standard" | "defect_fix"
+	/** 是否已缓存教师参考代码（只写标记，绝不写内容） */
+	hasReference?: boolean
 }
 
 export interface EnsureExperimentResult {
@@ -129,7 +135,8 @@ export const MAX_TEMPLATE_CHARS = 6000
  */
 export function ensureExperimentWorkspace(input: EnsureExperimentInput): EnsureExperimentResult {
 	const dir = experimentDirFor(input.workspaceRoot, input.assignmentId)
-	const templateName = templateFileNameFor(input.language)
+	const starterFiles = (input.starterFiles ?? []).filter((file) => (file?.name ?? "").trim())
+	const templateName = starterFiles[0] ? path.basename(starterFiles[0].name) : templateFileNameFor(input.language)
 	const templatePath = path.join(dir, templateName)
 	const files: string[] = []
 	let created = false
@@ -157,7 +164,14 @@ export function ensureExperimentWorkspace(input: EnsureExperimentInput): EnsureE
 			files.push(target)
 		}
 
-		writeIfMissing(templatePath, buildTemplateContent(input))
+		if (starterFiles.length > 0) {
+			// 缺陷代码模式：模板 = 教师给的起始代码（带缺陷），不覆盖学生已改的文件
+			for (const starter of starterFiles) {
+				writeIfMissing(path.join(dir, path.basename(starter.name)), starter.content)
+			}
+		} else {
+			writeIfMissing(templatePath, buildTemplateContent(input))
+		}
 		writeIfMissing(path.join(dir, EXPERIMENT_GUIDE_FILE), input.guideText?.trim() || GUIDE_PLACEHOLDER)
 		fs.mkdirSync(path.join(dir, EXPERIMENT_ATTACHMENT_DIR), { recursive: true })
 		fs.mkdirSync(path.join(dir, EXPERIMENT_LOG_DIR), { recursive: true })
@@ -171,6 +185,9 @@ export function ensureExperimentWorkspace(input: EnsureExperimentInput): EnsureE
 					startedAt: new Date().toISOString(),
 					language: (input.language ?? "python").toLowerCase(),
 					template: templateName,
+					experimentKind: input.experimentKind ?? "standard",
+					starterFiles: starterFiles.map((file) => path.basename(file.name)),
+					hasReference: Boolean(input.hasReference),
 				},
 				null,
 				2,
@@ -288,14 +305,24 @@ export function readExperimentAttachments(dir: string): ExperimentAttachmentText
 	}
 }
 
+/** task.json 的最小读取结构（旧文件缺新字段时按缺省处理） */
+export interface ExperimentTaskFile {
+	assignmentId?: string
+	startedAt?: string
+	template?: string
+	experimentKind?: "standard" | "defect_fix"
+	starterFiles?: string[]
+	hasReference?: boolean
+}
+
 /** 读回任务元数据（面板用它判断「已开始」） */
-export function readExperimentTaskFile(dir: string): { assignmentId?: string; startedAt?: string; template?: string } | null {
+export function readExperimentTaskFile(dir: string): ExperimentTaskFile | null {
 	try {
 		const file = path.join(dir, EXPERIMENT_TASK_FILE)
 		if (!fs.existsSync(file)) {
 			return null
 		}
-		return JSON.parse(fs.readFileSync(file, "utf8")) as { assignmentId?: string; startedAt?: string; template?: string }
+		return JSON.parse(fs.readFileSync(file, "utf8")) as ExperimentTaskFile
 	} catch {
 		return null
 	}

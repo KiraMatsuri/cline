@@ -14,6 +14,10 @@ export const MAX_GUIDE_SOURCE_CHARS = 12000
 export const MAX_GUIDE_SNIPPETS = 3
 /** 单段片段截断 */
 export const MAX_SNIPPET_CHARS = 600
+/** 缺陷代码模式：最多把几个起始文件写进 prompt / 指导书 */
+export const MAX_STARTER_FILES = 4
+/** 缺陷代码模式：单个起始文件在 prompt / 指导书里的截断长度 */
+export const MAX_STARTER_CODE_CHARS = 4000
 
 export interface GuideRequest {
 	assignmentTitle: string
@@ -24,6 +28,8 @@ export interface GuideRequest {
 	templateCode?: string
 	/** 教材检索片段（正文） */
 	snippets?: string[]
+	/** 缺陷代码模式：学生的起始代码（注释里写了实验要求）。仅用于生成指导书，绝不原样输出 */
+	starterCodeFiles?: { name: string; code: string }[]
 }
 
 /** 违禁词：出现即说明模型在越界（实验模式不允许完整实现） */
@@ -61,12 +67,17 @@ export function buildGuidePrompt(req: GuideRequest): { system: string; user: str
 		"3. 不要复述教师的指导书原文，要把它整理成学生能照着做的步骤。",
 		"4. 面向学生使用第二人称，中文，专业术语保留英文原文。",
 		"5. 输出 Markdown，必须依次包含四个二级标题：## 实验目标、## 涉及知识点、## 实验步骤、## 自检与提交。",
+		"6. 若提供了学生的起始代码，代码注释就是实验要求：据此组织目标与步骤，**绝对不要给出修复后的代码，也不要逐行告诉学生怎么改**。",
 		"只输出 Markdown 正文本身，不要加任何前后解释、不要用代码围栏包裹整份文档。",
 	].join("\n")
 
 	const parts: string[] = [`## 实验任务\n标题：${req.assignmentTitle}`]
 	if (req.assignmentDescription?.trim()) {
 		parts.push(`任务要求：\n${clip(req.assignmentDescription, 3000)}`)
+	}
+	const starterFiles = starterFilesOf(req)
+	if (starterFiles.length > 0) {
+		parts.push(formatStarterFilesForPrompt(starterFiles))
 	}
 	if (req.teacherGuide?.trim()) {
 		parts.push(`## 教师提供的指导书（需整理，不要照抄）\n${clip(req.teacherGuide, MAX_GUIDE_SOURCE_CHARS)}`)
@@ -127,6 +138,86 @@ export function validateGuide(text: string): GuideValidation {
 	return { ok: violations.length === 0, violations, sanitized: sanitized.trim() }
 }
 
+/** 起始代码里能确定提取出来的信号（不调用模型，纯正则） */
+interface StarterSignals {
+	requirements: string[]
+	checkpoints: string[]
+	concepts: string[]
+}
+
+const CONCEPT_PATTERNS: { pattern: RegExp; label: string }[] = [
+	{ pattern: /\bset\b|集合/, label: "集合（set）的去重与成员判断" },
+	{ pattern: /\bdict\b|字典/, label: "字典（dict）的键值访问与遍历" },
+	{ pattern: /\blist\b|列表/, label: "列表（list）的遍历与增删" },
+	{ pattern: /\btuple\b|元组/, label: "元组（tuple）的不可变特性" },
+	{ pattern: /\bcopy\b|深拷贝|浅拷贝/, label: "拷贝语义：浅拷贝与深拷贝的区别" },
+	{ pattern: /OrderedDict/, label: "有序字典（OrderedDict）的顺序语义" },
+]
+
+/** 只取有正文的起始文件，保持上传顺序，最多 MAX_STARTER_FILES 个 */
+function starterFilesOf(req: GuideRequest): { name: string; code: string }[] {
+	return (req.starterCodeFiles ?? [])
+		.filter((file) => Boolean(file?.name?.trim()) && Boolean(file?.code?.trim()))
+		.slice(0, MAX_STARTER_FILES)
+}
+
+function formatStarterFilesForPrompt(files: { name: string; code: string }[]): string {
+	const blocks = files.map(
+		(file) => `### ${file.name}\n\`\`\`\n${clip(file.code, MAX_STARTER_CODE_CHARS)}\n\`\`\``,
+	)
+	return [
+		"## 学生的起始代码（缺陷代码：代码注释里写了实验要求）",
+		"先把注释里的要求整理成目标与步骤，再写检查点；绝对不要给出修复后的代码，也不要逐行告诉学生怎么改。",
+		blocks.join("\n\n"),
+	].join("\n\n")
+}
+
+/** 取一行注释的正文（支持 #、//、/*、*、--、; 前缀） */
+function commentTextOf(line: string): string | null {
+	const match = line.trim().match(/^(?:#|\/\/|\/\*|\*|--|;)\s*(.*)$/)
+	if (!match) return null
+	const text = (match[1] ?? "").replace(/\*\/\s*$/, "").trim()
+	return text || null
+}
+
+const NUMBERED_ITEM = /^(?:\d+[.、)）]|[（(]\d+[)）]|[一二三四五六七八九十]+[、.])/
+const REQUIREMENT_PREFIX = /^(?:要求|注意|请|实现|修改|修复)/
+const REQUIREMENT_STRIP = /^(?:\d+[.、)）]|[（(]\d+[)）]|[一二三四五六七八九十]+[、.])\s*/
+
+/**
+ * 从起始代码里确定性提取要求/检查点/知识点。
+ *
+ * 缺陷代码模式的核心：要求写在注释里，所以即使模型不可用，降级指导书也不能是空模板。
+ */
+function collectStarterSignals(files: { name: string; code: string }[]): StarterSignals {
+	const requirements: string[] = []
+	const checkpoints: string[] = []
+	const concepts: string[] = []
+	const seen = new Set<string>()
+	const push = (list: string[], value: string, max: number) => {
+		const text = value.trim()
+		if (!text || seen.has(text) || list.length >= max) return
+		seen.add(text)
+		list.push(text)
+	}
+	for (const file of files) {
+		for (const line of file.code.split(/\r?\n/)) {
+			const comment = commentTextOf(line)
+			if (!comment) continue
+			if (NUMBERED_ITEM.test(comment)) {
+				push(requirements, comment.replace(REQUIREMENT_STRIP, ""), 8)
+			} else if (REQUIREMENT_PREFIX.test(comment)) {
+				push(checkpoints, comment, 6)
+			}
+		}
+	}
+	const lowered = files.map((file) => file.code).join("\n").toLowerCase()
+	for (const { pattern, label } of CONCEPT_PATTERNS) {
+		if (pattern.test(lowered)) push(concepts, label, 6)
+	}
+	return { requirements, checkpoints, concepts }
+}
+
 /**
  * 降级模板：模型不可用/连续越界时使用。
  *
@@ -135,6 +226,32 @@ export function validateGuide(text: string): GuideValidation {
 export function buildFallbackGuide(req: GuideRequest): string {
 	const title = req.assignmentTitle || "本次实验"
 	const requirement = clip(req.assignmentDescription ?? "", 1200) || "（教师未填写文字要求，请参考附件中的实验指导书）"
+	const starterFiles = starterFilesOf(req)
+	const signals = collectStarterSignals(starterFiles)
+	const knowledgeLines = [
+		req.teacherGuide?.trim()
+			? `- 见教师附件《实验指导书》与任务要求（共 ${req.teacherGuide.trim().length} 字）。`
+			: "- 见任务要求与相关教材章节。",
+		...signals.concepts.map((concept) => `- ${concept}`),
+		...(starterFiles.length > 0 ? [`- 起始代码共 ${starterFiles.length} 个文件，要求写在代码注释里。`] : []),
+	]
+	const stepLines =
+		signals.requirements.length > 0
+			? signals.requirements.map((item, index) => `${index + 1}. ${item}`)
+			: [
+					"1. 读题：用自己的话写下输入、输出与边界情况。",
+					"2. 拆解：把任务拆成 2~3 个可单独验证的小步骤。",
+					"3. 实现：先写最直接的做法，跑通后再考虑优化。",
+					"4. 调试：出错时先读报错类型与行号，再定位变量取值。",
+					"5. 复盘：记录你改动的关键点，准备回答提交时的思考题。",
+				]
+	const checklistLines = [
+		...signals.checkpoints.map((item) => `- [ ] ${item}`),
+		"- [ ] 结果符合任务要求，边界输入（空、0、负数、超长）都试过。",
+		"- [ ] 代码里的变量名能说明含义。",
+		"- [ ] 能说清每段代码为什么这么写。",
+		"- [ ] 完成后点击侧栏「提交任务」，回答思考题并确认上传。",
+	]
 	const lines = [
 		`# ${title} · 实验指导`,
 		"",
@@ -147,9 +264,7 @@ export function buildFallbackGuide(req: GuideRequest): string {
 		"",
 		"## 涉及知识点",
 		"",
-		req.teacherGuide?.trim()
-			? `- 见教师附件《实验指导书》与任务要求（共 ${req.teacherGuide.trim().length} 字）。`
-			: "- 见任务要求与相关教材章节。",
+		...knowledgeLines,
 		"",
 		"## 任务要求",
 		"",
@@ -157,18 +272,11 @@ export function buildFallbackGuide(req: GuideRequest): string {
 		"",
 		"## 实验步骤",
 		"",
-		"1. 读题：用自己的话写下输入、输出与边界情况。",
-		"2. 拆解：把任务拆成 2~3 个可单独验证的小步骤。",
-		"3. 实现：先写最直接的做法，跑通后再考虑优化。",
-		"4. 调试：出错时先读报错类型与行号，再定位变量取值。",
-		"5. 复盘：记录你改动的关键点，准备回答提交时的思考题。",
+		...stepLines,
 		"",
 		"## 自检与提交",
 		"",
-		"- [ ] 结果符合任务要求，边界输入（空、0、负数、超长）都试过。",
-		"- [ ] 代码里的变量名能说明含义。",
-		"- [ ] 能说清每段代码为什么这么写。",
-		"- [ ] 完成后点击侧栏「提交任务」，回答思考题并确认上传。",
+		...checklistLines,
 	].join("\n")
 	return lines
 }

@@ -24,6 +24,7 @@ import {
 	BUNDLE_PART_FIELDS,
 	BUNDLE_SCHEMA,
 	type BundleAnswer,
+	type BundleCustomQuestion,
 	type BundleIngestResult,
 	type BundleLogInfo,
 	type BundleMeta,
@@ -337,6 +338,8 @@ export interface BuildMetaOptions {
 	idempotencyKey?: string
 	/** BN-16：提交时还没保存到磁盘的文件（内容取自编辑器缓冲区） */
 	unsavedFiles?: string[]
+	/** 自拟思考题（v2）：学生自己出的题，可选；旧服务端会忽略这个字段 */
+	customQuestions?: BundleCustomQuestion[]
 }
 
 /** 组装 meta：schema 与时间戳在这里补齐，调用方不用记契约细节 */
@@ -357,6 +360,8 @@ export function buildBundleMeta(options: BuildMetaOptions): BundleMeta {
 	if (options.clientVersion) meta.client_version = options.clientVersion
 	if (options.idempotencyKey) meta.idempotency_key = options.idempotencyKey
 	if (options.unsavedFiles && options.unsavedFiles.length > 0) meta.unsaved_files = options.unsavedFiles
+	// 空数组不写进 meta：服务端据此区分「旧版本客户端没这个能力」与「本次没自拟题」
+	if (options.customQuestions && options.customQuestions.length > 0) meta.custom_questions = options.customQuestions
 	return meta
 }
 

@@ -1,5 +1,59 @@
 # Changelog
 
+## [Unreleased] — 2026-11-03
+
+### Added
+
+- **缺陷代码实验模式：起始代码规划与落盘**（新增 `src/core/teaching/starterFiles.ts`，扩展 `src/core/teaching/ExperimentWorkspace.ts`）：`planStarterFiles()` 把任务附件里 `role="starter"` 的代码按上传顺序规划成起始文件——单文件用语言模板名（`.py` → `main.py`、`.java` → `Main.java`），多文件用 `main1.ext…mainN.ext`，原文件名只进 GUIDE 与 warnings；`ensureExperimentWorkspace()` 新增 `starterFiles` / `experimentKind` / `hasReference`，起始文件与旧模板一样 `writeIfMissing`（二次进入不覆盖学生改动），`task.json` 记录 `experimentKind`、`starterFiles`、`hasReference`，旧字段保持兼容。
+- **参考代码全局缓存（仅模型可见）**（新增 `src/core/teaching/referenceCodeCache.ts`）：`writeReferenceCache()` 把教师参考代码原子写入 `<globalStorage>/teaching/references/<assignmentId>.json`（单文件 200KB、总量 40000 字截断并标注），`readReferenceCache()` 对缺失/损坏返回 `null`，`formatReferenceMaterial()` 生成带「仅模型可见」标题与文件围栏的正文；缓存**绝不**写进学生工作区、日志或 GUIDE。
+- **GUIDE 读取起始代码**（`src/core/teaching/experimentGuide.ts`）：`GuideRequest.starterCodeFiles` 让指导书生成看到「学生的起始代码（缺陷代码：代码注释里写了实验要求）」（最多 4 个文件、每文件 4000 字），system prompt 明确禁止给出修复后的代码或逐行改法；模型不可用时 `buildFallbackGuide()` 从注释确定性地抽取编号要求（→ 实验步骤）、`要求/注意/请/实现/修改` 注释（→ 检查点）与 `set/dict/copy/OrderedDict` 等概念（→ 知识点）。
+- **开始实验新链路**（`src/core/teaching/AssignmentManager.ts`）：`startExperiment()` 先拉 `role="starter"` 附件正文 → 规划起始文件 → 生成 GUIDE（带起始代码）→ 建实验目录 → 拉参考代码附件并写入缓存 → 记录会话字段 → 打开第一个起始文件；消息提示「起始文件 N 个 / 参考代码已缓存」，参考代码拉取失败只提示「参考代码暂不可用，答疑将按普通模式进行」，不阻断开始实验。
+- **答疑上下文注入参考代码**（`src/core/teaching/TeachingContext.ts`、`src/core/task/index.ts`）：`TeachingContextInput.reference` 新增「参考代码（仅模型可见）」段（1500 字配额，排在指导书/附件之后、模板与检索回忆之前），注入时实验上下文预算从 6000 提到 7500，并在实验伪代码约束后追加「只用于对照讲解、不得原样输出或逐行给改法」的硬约束；`experimentId` 为空或缓存不可读时静默跳过。
+- **参考代码泄露检测 A（detect-only）**（新增 `src/core/teaching/referenceLeakGuard.ts`）：`detectReferenceLeak()` 检测助手输出与参考代码「连续 ≥6 行非注释相同」或「连续 ≥200 字符相同」，剔注释/空行、学生自己的代码豁免；`Task.persistAssistantTurnLog` 命中时只 `Logger.warn("[ReferenceLeak] ...")` 并计数，**不修改、不阻断**助手输出，检测异常也被吞掉。
+- **出题材料对比参考代码**（`src/core/teaching/submission/questionMaterials.ts`、`QuestionPrompt.ts`、`QuestionGenerator.ts`）：`buildReferenceMaterial()` 以 4000 字预算把参考代码装配进 `QuestionMaterials.reference`（标题写明「仅模型可见，不得在题干或提示中引用、复述或照抄」），`QuestionPrompt` v3 新增同名隐藏段、system prompt 增加「据此判断学生实现与标答差距，禁止复述/贴出/逐行解释参考代码」；`QuestionGenerator` 透传 `reference`。
+- **没有指导书时用起始代码反推任务**（`src/core/teaching/submission/guideTaskPlanner.ts`）：新增 `planGuideTasksFromCode()`——模型优先从注释/docstring 抽业务要求（`source:"code-llm"`），失败退回正则（编号条目、`一、`、`要求/注意/请/实现/修改/修复` 注释，`source:"code-regex"`），注释里没有要求时按文件数各给一个粗任务；概念点由 `set/dict/copy/queue/OrderedDict` 等代码线索推断（上限 8），全程不抛错。
+- **提交链路接入起始代码与参考代码**（`src/core/teaching/AssignmentManager.ts`）：`prepareSubmission()` 在指导书正文为空时读 `task.json` 记录的起始文件反推任务，并按「缓存优先、缺失即时拉取」取参考代码正文参与出题；两者失败都只记 warning，不让提交失败。
+
+### Changed
+
+- **实验会话文件新字段**（`src/core/teaching/ExperimentSession.ts`）：`active-experiment.json` 增加可选 `experimentKind`、`starterFiles`、`hasReference`；旧会话文件（无这些字段）照常可读，非法值按缺省忽略。
+- **出题依据枚举扩展**（`src/core/teaching/submission/bundleTypes.ts`）：`QuestionBasis` 增加 `"reference"`，未知 basis 在报告端仍按原逻辑透传/忽略。
+- **开始实验的模板选择**：有起始文件时实验目录里第一个起始文件即「打开的文件」与 `task.json.template`（无起始代码时仍是语言模板骨架），`language` 由扩展名推断。
+
+### Fixed
+
+- **无起始代码且无模板时的提示**：不再静默生成占位骨架，开始实验后明确提示「没有起始代码，也没有模板：实验目录里的模板文件只是占位骨架」，避免学生误以为是题目给的代码。
+## [Unreleased] — 2026-11-01
+
+### Changed
+
+- **提交链路接入自拟思考题**（`src/core/teaching/AssignmentManager.ts`、`src/hosts/vscode/ThinkingQuestionsPanelProvider.ts`、`SubmissionPackager.ts`）：面板确认回调扩成 `(answers, customQuestions)`，扩展侧先 `normalizeCustomQuestions()` 归一化（超限/格式错误时只回错误、**不关闭面板**，保住学生已写内容），校验通过后拼进提交包 `meta.custom_questions`；`confirmSubmission()` 成功后回执追加「｜自拟思考题 N 道」，空数组不写 `custom_questions`（服务端据此区分旧客户端）。
+- **思考题 v2：以实验指导书为主材料**（`src/core/teaching/submission/QuestionPrompt.ts`）：system prompt 从「检验学生是否真的理解自己交上来的代码」改为「基于教师提供的指导书与教材出概念题」，明确禁止针对具体变量值、字符串空格、变量命名的微观细节题，输出字段扩展为 `task/question/intent/difficulty/hint/concepts/basis`；user prompt 段落改为「实验任务 → 实验指导书正文 → 学生薄弱点（仅用于选题）→ 代码概况（不要逐行审查）→ 运行痕迹（失败优先）→ 题数与难度要求」，指导书正文超过 12000 字截断。
+- **出题材料装配**（新增 `src/core/teaching/submission/questionMaterials.ts`）：`loadGuideText()` 按「description ≥200 字直接当正文 → 否则取优先级最高的可预览附件（md > docx > doc > pdf > txt > pptx）解析成文本，解析失败降级回 description」装配指导书，正文上限 12000 字；任何失败都只记 warning、绝不抛错阻断提交。`toDetailAttachments()` 把后端附件字段（`original_name`/`file_size`/`mime_type`）映射成面板输入形状，直接复用 `pickGuideAttachment()` 的优先级规则。
+- **提交链路接入指导书**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 在出题前装配指导书正文并传给 `generateThinkingQuestions()`，日志记录来源（description / attachment / mixed / none）与字数，`prepareSubmission` 回执新增 `guideSource` / `guideChars`，便于排查「题目为什么问不到点上」。
+
+### Added
+
+- **自拟思考题校验与指导书建议**（新增 `src/core/teaching/submission/customQuestions.ts`）：`normalizeCustomQuestions()` 做只降级不抛错的归一化（丢非对象/空题干、题干截 500、作答截 2000、忽略客户端 `seq` 按序重排、超 35 道直接返回可读错误 `自拟思考题最多 35 道，请删减后再提交`）；`parseCustomQuestionHint()` 从指导书里识别「每个任务自拟不少于 N 道」/「共 N 道」建议（阿拉伯与中文数字，×任务数），只作为**非阻断提示**下发给面板，不参与提交校验。
+- **面板载荷装配**（新增 `src/core/teaching/submission/panelPayload.ts`）：`buildThinkingQuestionsPayload()` 统一装配面板载荷，可选字段只在有值时才写入（`0` 仍是有效值），空数组省略，`questions`/`codeFiles` 非数组时兜底为空数组，避免旧面板读到 `undefined`。
+- **提交契约支持自拟题**（`src/core/teaching/submission/bundleTypes.ts`）：新增 `BundleCustomQuestion{seq?,question,answer}`、`BundleMeta.custom_questions?`、`ThinkingQuestionsPayload.customQuestionHint?`，`BUNDLE_LIMITS` 增加 `maxCustomQuestions:35` / `maxCustomQuestionChars:500` / `maxCustomAnswerChars:2000`（与系统题上限分开计数：系统题是模型出的，自拟题是学生写的，混在一个池子里会让「模型少出题」变成「学生少问」）。
+- **面板自拟题交互**（`webview-ui/src/components/teaching/ThinkingQuestionsForm.tsx`）：思考题面板新增「自拟思考题」区 —— 只读列表（`#seq` + 摘要 + 编辑/删除）与草稿卡两态，问题必填 ≤500、作答可留空 ≤2000（右下角实时计数），重复问题只给 ⚠️ 非阻断提示，满 35 道禁用添加/追加；未保存时点「取消」或「确认提交」都先弹三选一「保存并关闭 / 放弃修改并关闭 / 取消」；编辑中草稿 300ms 防抖写入 `vscode.setState`（与原 state 合并，不覆盖其它字段），面板重载后恢复并提示「已恢复上次未保存的草稿」；指导书建议以 💡 提示显示在区域顶部。
+- **指导书任务解析**（新增 `src/core/teaching/submission/guideTaskPlanner.ts`）：`planGuideTasks()` 先让模型把指导书正文解析成结构化任务（标题/要求/概念点/阅读材料/难度，JSON 容错、20s 超时），失败或解析为空时降级为正则切分（「实验任务一：」「任务 1、」「第一部分」等标题 + 内置语法概念词典），再失败返回 `source:"none"`。结果按「assignmentId + 指导书哈希」缓存 30 分钟；全程不抛错，出题链路因此可以安全地把它当作「有则更好」的材料。
+- **教材片段召回**（新增 `src/core/teaching/submission/textbookRecall.ts`）：`recallTextbookChunks()` 按任务概念点生成 query 调 `/api/v1/wiki/search`，再逐个 `/api/v1/wiki/chunk` 取**全文**（search 的 200 字 snippet 不足以出概念题），每段 800 字、总量 6000 字、chunkId 去重、8s 超时、10 分钟缓存；wiki 不可达/为空时静默返回空数组。
+- **题数计划**（新增 `src/core/teaching/submission/questionPlan.ts`）：`planQuestionCounts()` 按设计 §8.2 给每个任务分配 1–4 道（要求长/概念多/含对比类措辞/该任务有失败或追问时 +1），代码/日志题 1–3 道，总量 clamp 到 3–30；超限时按复杂度从低到高轮转削题且每任务至少留 1 道。没有解析出任务时退回旧的 `decideQuestionCount()`。
+
+### Changed
+
+- **prompt v2 补齐任务/教材/对话/薄弱点段**（`src/core/teaching/submission/QuestionPrompt.ts`）：user prompt 在「实验任务」下新增「解析出的实验任务」列表，并加入「教材参考片段」「学生薄弱点」「对话摘要」三段；「本次要求」改为按 `QuestionPlan` 逐任务给出题数（任务 1 出 N 道、代码/日志题 M 道、总题数 K 道），没有计划时保持旧的单总数文案。
+- **出题材料装配扩展**（`src/core/teaching/submission/questionMaterials.ts`）：新增 `buildDialogueMaterial()`（最近 3 轮学生提问 + 最后一条助手回答，去 DSML/工具标签、密钥打码、≤1500 字，附带「为什么/区别/报错」类追问计数）、`buildWeaknessMaterial()`（失败命令 + 报错那一行 + 学生卡住的追问，各 ≤6 条）、`buildTextbookQueries()` 与 `assembleQuestionMaterials()`（教材总预算 6000 字，超预算整段跳过，meta 记录来源与字数）。
+- **生成器接题数计划与任务分组兜底**（`src/core/teaching/submission/QuestionGenerator.ts`、`thinkingQuestions.ts`）：有 `plan` 时题数以计划为准（上限 30），解析器额外接受 `task/concepts/basis`（非法值降级）；模型给少/不可用时改为按任务出概念题模板（新增 `buildTaskTemplateQuestions()`），保证每道题都能对应到任务与概念点，而不是退回泛泛而问的旧 7 题模板。
+- **提交链路串起出题材料流水线**（`src/core/teaching/AssignmentManager.ts`）：`handlePrepareSubmission` 依次执行「指导书 → 任务解析 → 教材召回 → 对话/薄弱点装配 → 题数计划 → 出题」，每一步单独 try/catch 降级（任一步失败只是少一类材料，绝不阻断提交），日志记录任务数/召回 query 数与片段数/题数计划；`prepareSubmission` 回执新增 `guideTaskCount`/`textbookCount`/`textbookQueryCount`。
+- **提交契约扩展**（`src/core/teaching/submission/bundleTypes.ts`）：`BUNDLE_LIMITS.maxQuestions` 5→30（v2 按任务出题后题数显著增加，仍保留 `minQuestions` 3），`BundleQuestion` 新增可选 `task`/`concepts`/`basis`，`ThinkingQuestionsPayload` 新增 `guideTaskCount`/`textbookCount`；新字段全部可选，旧服务端与旧面板不受影响。
+
+### Fixed
+
+- **对话摘要残留工具标签**（`questionMaterials.ts` 的 `stripToolTags`）：此前只清最内层 `<invoke>`/`<parameter>`，嵌套的工具调用块会漏下 `</function_calls>` 这类残余，进了出题 prompt；现在补一道通用工具标签清理，并把残余尖括号替换成空格，保证摘要里只有自然语言。
+
 ## [Unreleased] — 2026-10-25
 
 ### Added

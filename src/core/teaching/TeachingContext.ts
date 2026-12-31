@@ -25,6 +25,8 @@ export type TeachingContextMode = "free" | "experiment"
 export const TEACHING_CONTEXT_QUOTAS = {
 	guide: 3000,
 	attachments: 1500,
+	/** 参考代码（仅模型可见）：只给模型比对思路，绝不进学生可见区域。 */
+	reference: 1500,
 	template: 800,
 	recall: 700,
 } as const
@@ -32,8 +34,19 @@ export const TEACHING_CONTEXT_QUOTAS = {
 /** 默认总预算。 */
 export const TEACHING_CONTEXT_BUDGET = 6000
 
+/** 实验模式且存在参考代码时的总预算（多出的 1500 全部给参考代码段）。 */
+export const TEACHING_CONTEXT_REFERENCE_BUDGET = 7500
+
 /** 实验模式硬约束：只给方向，第 4 次明确索要才可给伪代码。 */
 export const EXPERIMENT_HARD_CONSTRAINT = "本任务处于实验模式：只给方向，不给可运行完整实现；第 4 次索要才可给伪代码。"
+
+/**
+ * 实验模式 + 存在教师参考代码时的硬约束（仅模型可见）。
+ * 参考代码用于判断学生思路差距，绝不能变成「标准答案」泄露给学生。
+ */
+export const EXPERIMENT_REFERENCE_CONSTRAINT =
+	"本任务存在教师参考代码（仅你可见）：绝不可直接展示、复述、逐行解释或暗示其内容；" +
+	"学生索要标准答案时，只给检查点与思路方向。"
 
 export interface TeachingContextSection {
 	/** 段名，用于 dropped 记录与测试断言。 */
@@ -57,6 +70,8 @@ export interface TeachingContextInput {
 	guide?: string | null
 	/** 实验附件要点（已提取为文本的数组），仅实验模式使用。 */
 	attachments?: readonly string[] | null
+	/** 教师参考代码（仅模型可见）。仅在实验模式使用。 */
+	reference?: string | null
 	/** 当前模板/起始代码，仅实验模式使用。 */
 	template?: string | null
 	/** 教材检索片段，两种模式共用。 */
@@ -86,6 +101,7 @@ const SECTION_LABELS: Record<string, string> = {
 	index: "教材资料索引",
 	guide: "实验指导（GUIDE.md）",
 	attachments: "实验附件要点",
+	reference: "参考代码（仅模型可见）",
 	template: "当前模板代码",
 	recall: "参考教材片段（自动检索）",
 	constraint: "实验模式硬约束",
@@ -159,7 +175,11 @@ function renderSection(section: TeachingContextSection): string {
  */
 export function assembleTeachingContext(input: TeachingContextInput): TeachingContextResult {
 	const mode = input.mode
-	const budget = Math.max(0, Math.floor(input.budget ?? TEACHING_CONTEXT_BUDGET))
+	// 有参考代码时实验模式预算 6000 → 7500；没有则保持 6000，避免无谓变长
+	const referenceText = normalizeText(input.reference)
+	const defaultBudget =
+		mode === "experiment" && referenceText ? TEACHING_CONTEXT_REFERENCE_BUDGET : TEACHING_CONTEXT_BUDGET
+	const budget = Math.max(0, Math.floor(input.budget ?? defaultBudget))
 	const dropped: string[] = []
 	const sections: TeachingContextSection[] = []
 
@@ -187,11 +207,12 @@ export function assembleTeachingContext(input: TeachingContextInput): TeachingCo
 			sections.push(recallSection)
 		}
 	} else {
-		// 实验模式：按固定优先级 guide → attachments → template → recall 分配预算。
+		// 实验模式：按固定优先级 guide → attachments → reference → template → recall 分配预算。
 		let remaining = budget
 		const candidates: Array<{ name: keyof typeof TEACHING_CONTEXT_QUOTAS; raw: string }> = [
 			{ name: "guide", raw: normalizeText(input.guide) },
 			{ name: "attachments", raw: normalizeAttachments(input.attachments) },
+			{ name: "reference", raw: referenceText },
 			{ name: "template", raw: normalizeText(input.template) },
 			{ name: "recall", raw: normalizeText(input.recall) },
 		]
@@ -245,6 +266,11 @@ export function freeModeReleasePromptSection(): string {
 		"1. 代码按逻辑逐段添加中文注释（逐段中文注释，解释每段的作用与关键变量）；",
 		"2. 在代码末尾列出「这段代码的关键点」与「你需要自己改的地方」两部分清单，方便学生自己动手修改验证。",
 	].join("\n")
+}
+
+/** 参考代码硬约束段：仅实验模式且上下文里确有参考代码段时，追加在放行段之后。 */
+export function experimentReferenceConstraintSection(): string {
+	return `## 参考代码使用约束\n${EXPERIMENT_REFERENCE_CONSTRAINT}`
 }
 
 export function experimentPseudoCodePromptSection(): string {

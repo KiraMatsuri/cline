@@ -39,6 +39,7 @@ import { Logger } from "@/shared/services/Logger"
 import { normalizeServerUrl } from "./serverUrl"
 import type {
 	BundleAnswer,
+	BundleCustomQuestion,
 	BundleIngestResult,
 	BundleQuestion,
 	BundleRunTrace,
@@ -54,6 +55,18 @@ import {
 import type { QuestionCountPolicy } from "./submission/QuestionCountPolicy"
 import { generateThinkingQuestions } from "./submission/QuestionGenerator"
 import { describeLLMFailure, isAuthFailure, resolveQuestionLLMTargets } from "./submission/questionLLM"
+import { type GuideTask, planGuideTasks, planGuideTasksFromCode } from "./submission/guideTaskPlanner"
+import {
+	assembleQuestionMaterials,
+	buildTextbookQueries,
+	type GuideMaterial,
+	loadGuideText,
+	type TextbookMaterial,
+} from "./submission/questionMaterials"
+import { DEFAULT_MAX_TOTAL_QUESTIONS, planQuestionCounts, type QuestionPlan } from "./submission/questionPlan"
+import { recallTextbookChunks } from "./submission/textbookRecall"
+import { normalizeCustomQuestions, parseCustomQuestionHint } from "./submission/customQuestions"
+import { buildThinkingQuestionsPayload } from "./submission/panelPayload"
 import {
 	buildBundleMeta,
 	type CollectedCodeFile,
@@ -95,6 +108,9 @@ import {
 	normalizeGuideMarkdown,
 	validateGuide,
 } from "./experimentGuide"
+import { HostProvider } from "@hosts/host-provider"
+import { readReferenceCache, writeReferenceCache } from "./referenceCodeCache"
+import { planStarterFiles, type StarterAttachmentInput, type StarterFilesPlan } from "./starterFiles"
 
 // ============================================================================
 //  类型定义
@@ -117,6 +133,8 @@ export interface Attachment {
 	original_name: string
 	file_size: number
 	mime_type: string
+	/** 附件角色（material 资料 / starter 起始代码 / reference 参考代码），旧后端缺省为 material */
+	role?: string
 }
 
 /** 学生信息 — 可持久化到 VS Code 全局状态中 */
@@ -208,6 +226,8 @@ interface PendingSubmission {
 	/** 出题使用的模型（直接来自 Cline 设置；缺省表示降级为通用题） */
 	llmProvider?: string
 	llmModel?: string
+	/** 本次出题的题数计划（P2：任务题分配 + 代码/日志题），确认提交时用于校验答案条数 */
+	questionPlan?: QuestionPlan
 }
 
 /**
@@ -226,7 +246,7 @@ interface QuestionLLMCaller {
 /** 面板打开回调：由宿主（VscodeWebviewProvider）注入，避免 AssignmentManager 直接依赖 vscode 面板 */
 export type ThinkingPanelOpener = (
 	payload: ThinkingQuestionsPayload,
-	onConfirm: (answers: BundleAnswer[]) => Promise<ThinkingConfirmResult>,
+	onConfirm: (answers: BundleAnswer[], customQuestions: BundleCustomQuestion[]) => Promise<ThinkingConfirmResult>,
 ) => void
 
 /** 详情面板的两种反向调用（面板 → 扩展） */
@@ -329,9 +349,16 @@ export class AssignmentManager {
 	/** 会话态广播（宿主注入：把 new/ended 推给侧栏，实验态横幅据此显隐） */
 	private sessionBroadcaster: ((view: ExperimentSessionView) => void) | null = null
 
-	constructor(apiBase?: string) {
+	/**
+	 * 参考代码缓存的存储根（全局存储，绝不写进学生工作区）。
+	 * 缺省取宿主全局存储目录，测试可注入临时目录。
+	 */
+	private storageRoot: string
+
+	constructor(apiBase?: string, options: { storageRoot?: string } = {}) {
 		// 若调用方未传值，使用默认兜底；后续可通过 refreshApiBaseFromConfig 或 setApiBase 覆盖
 		this.apiBase = AssignmentManager.normalizeApiBase(apiBase ?? AssignmentManager.DEFAULT_API_BASE)
+		this.storageRoot = options?.storageRoot ?? HostProvider.get().globalStorageFsPath
 	}
 
 	/**
@@ -592,7 +619,10 @@ export class AssignmentManager {
 				// 面板内部走 onConfirm 回调；这里留一条 IPC 入口便于调试与后续复用
 				case "confirmSubmission": {
 					const answers = Array.isArray(payload["answers"]) ? (payload["answers"] as BundleAnswer[]) : []
-					const result = await this.confirmSubmission(answers)
+					// 面板已清洗过一次，这里再洗一次：IPC 入口也能被调试脚本直接调用，
+					// 上传侧不能假设「调用方一定守规矩」。
+					const custom = normalizeCustomQuestions(payload["customQuestions"])
+					const result = await this.confirmSubmission(answers, custom.items)
 					postMessage({
 						command: "confirmSubmission",
 						success: result.success,
@@ -863,13 +893,18 @@ export class AssignmentManager {
 	 * 模型不可用、超时、或输出越界（给完整实现）时**一律降级**为结构模板：
 	 * 指导书是学生进入实验的第一屏，宁可是通用步骤，也不能是空文件或带答案的代码。
 	 */
-	private async buildExperimentGuide(assignment: Assignment): Promise<string> {
+	private async buildExperimentGuide(
+		assignment: Assignment,
+		/** 学生的起始代码（缺陷代码模式）：注释里就是实验要求，指导书据此组织 */
+		starterCodeFiles?: { name: string; code: string }[],
+	): Promise<string> {
 		const req: GuideRequest = {
 			assignmentTitle: assignment.title,
 			assignmentDescription: assignment.description,
 			teacherGuide: this.detailGuideText,
 			templateCode: assignment.template_code,
 			snippets: [],
+			starterCodeFiles,
 		}
 		const fallback = buildFallbackGuide(req)
 
@@ -924,10 +959,17 @@ export class AssignmentManager {
 				return { ok: false, message: `已有进行中的实验「${other}」，请先「提交实验」或「结束实验」后再开始本实验` }
 			}
 
+			// 【P2 缺陷代码模式】可见附件里 role==="starter" 的代码文件就是学生的起始代码
+			const starterPlan = await this.planStarterFilesFromAttachments(assignment)
+			for (const warning of starterPlan.warnings) {
+				Logger.warn(`[AssignmentManager] ${warning}`)
+			}
+
 			// 已建过实验目录就不再生成指导书（学生可能已经改过 GUIDE.md）
 			const dir = experimentDirFor(workspaceRoot, assignment.id)
 			const existed = Boolean(readExperimentTaskFile(dir))
-			const guideText = existed ? this.detailGuideText : await this.buildExperimentGuide(assignment)
+			const starterCodeFiles = starterPlan.files.map((file) => ({ name: file.name, code: file.content }))
+			const guideText = existed ? this.detailGuideText : await this.buildExperimentGuide(assignment, starterCodeFiles)
 
 			const res = ensureExperimentWorkspace({
 				workspaceRoot,
@@ -935,12 +977,21 @@ export class AssignmentManager {
 				templateCode: assignment.template_code,
 				assignmentTitle: assignment.title,
 				guideText,
+				starterFiles: starterPlan.files.map((file) => ({ name: file.name, content: file.content })),
+				experimentKind: starterPlan.kind,
 			})
 			if (!res.ok) {
 				return { ok: false, message: res.error ?? "创建实验目录失败" }
 			}
 
-			// 打开模板文件，让学生的注意力落在该改的文件上
+			// 参考代码只写全局缓存：绝不进学生工作区、GUIDE、日志
+			const reference = await this.cacheReferenceCode(assignment)
+			const hasReference = reference.hasReference
+			if (!hasReference && reference.referenceCount > 0) {
+				vscode.window.showInformationMessage("ℹ️ 参考代码暂不可用，答疑将按普通模式进行")
+			}
+
+			// 打开第一个起始文件（无起始代码时就是模板骨架），让学生的注意力落在该改的文件上
 			try {
 				const uri = vscode.Uri.file(res.templatePath)
 				const document = await vscode.workspace.openTextDocument(uri)
@@ -957,18 +1008,181 @@ export class AssignmentManager {
 				assignmentTitle: assignment.title,
 				language: "python",
 				template: taskFile?.template,
+				experimentKind: starterPlan.kind,
+				starterFiles: taskFile?.starterFiles,
+				hasReference,
 			})
 			this.broadcastExperimentSession(workspaceRoot)
 
-			vscode.window.showInformationMessage(
-				res.created ? `🧪 实验已开始：${assignment.title}` : `🧪 已回到实验：${assignment.title}`,
-			)
+			const notes: string[] = []
+			if (starterPlan.files.length > 0) notes.push(`起始文件 ${starterPlan.files.length} 个`)
+			if (hasReference) notes.push("参考代码已缓存")
+			const base = res.created ? `🧪 实验已开始：${assignment.title}` : `🧪 已回到实验：${assignment.title}`
+			vscode.window.showInformationMessage(notes.length > 0 ? `${base}（${notes.join("，")}）` : base)
+			if (starterPlan.files.length === 0 && !assignment.template_code) {
+				vscode.window.showWarningMessage(
+					"⚠️ 没有起始代码，也没有模板：实验目录里的模板文件只是占位骨架，请按任务要求自己实现。",
+				)
+			}
 			return { ok: true, experimentDir: res.dir }
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error)
 			vscode.window.showErrorMessage(`❌ 开始实验失败: ${msg}`)
 			return { ok: false, message: msg }
 		}
+	}
+
+	/**
+	 * 【P2 缺陷代码模式】把任务附件里 role==="starter" 的代码文件拉成起始代码计划。
+	 *
+	 * 读取失败不抛：降级成「没有起始代码」，由 startExperiment 给学生兜底提示。
+	 */
+	private async planStarterFilesFromAttachments(assignment: Assignment): Promise<StarterFilesPlan> {
+		const starters = (assignment.attachments ?? []).filter((attachment) => attachment?.role === "starter")
+		const inputs: StarterAttachmentInput[] = []
+		for (const attachment of starters) {
+			const fetched = await this.fetchAttachmentText(assignment.id, attachment.id, { maxChars: 200_000 })
+			if (!fetched.ok) {
+				Logger.warn(`[AssignmentManager] 读取起始代码「${attachment.original_name}」失败：${fetched.error}`)
+			}
+			inputs.push({
+				name: attachment.original_name,
+				role: attachment.role,
+				text: fetched.ok ? fetched.text : null,
+			})
+		}
+		return planStarterFiles({
+			attachments: inputs,
+			language: "python",
+			fallbackTemplate: assignment.template_code,
+		})
+	}
+
+	/** 拉取任务的参考代码附件元数据（仅模型可见，不进工作区）；失败返回空数组。 */
+	private async fetchReferenceAttachments(
+		assignmentId: string,
+	): Promise<{ id: number; original_name: string; file_size?: number; mime_type?: string }[]> {
+		try {
+			const url = `${this.apiBase}/api/v1/assignments/${encodeURIComponent(assignmentId)}/reference-attachments`
+			const response = await this.fetchWithRetry(url, { method: "GET" })
+			if (!response.ok) {
+				Logger.warn(`[AssignmentManager] 拉取参考代码附件失败：HTTP ${response.status}`)
+				return []
+			}
+			const result = (await response.json()) as {
+				ok?: boolean
+				data?: { id: number; original_name: string; file_size?: number; mime_type?: string }[]
+			}
+			return Array.isArray(result?.data) ? result.data : []
+		} catch (error) {
+			Logger.warn(`[AssignmentManager] 拉取参考代码附件异常：${error instanceof Error ? error.message : String(error)}`)
+			return []
+		}
+	}
+
+	/**
+	 * 【P2】把参考代码写进全局存储缓存（只给模型答疑/出题比对用）。
+	 *
+	 * 返回 hasReference 供会话文件记录；referenceCount 用来区分「没有参考代码」与「有但暂时拉不到」，
+	 * 后者要给学生一句「参考代码暂不可用」的提示，不能静默降级。
+	 */
+	private async cacheReferenceCode(
+		assignment: Assignment,
+	): Promise<{ hasReference: boolean; referenceCount: number }> {
+		const refs = await this.fetchReferenceAttachments(assignment.id)
+		if (refs.length === 0) return { hasReference: false, referenceCount: 0 }
+
+		const files: { name: string; content: string }[] = []
+		for (const ref of refs) {
+			const fetched = await this.fetchAttachmentText(assignment.id, ref.id, { maxChars: 200_000 })
+			if (fetched.ok) {
+				files.push({ name: ref.original_name, content: fetched.text })
+			} else {
+				Logger.warn(`[AssignmentManager] 读取参考代码「${ref.original_name}」失败：${fetched.error}`)
+			}
+		}
+		if (files.length === 0) return { hasReference: false, referenceCount: refs.length }
+
+		const written = writeReferenceCache({
+			storageRoot: this.storageRoot,
+			assignmentId: assignment.id,
+			files,
+		})
+		if (!written.ok) {
+			Logger.warn(`[AssignmentManager] 参考代码缓存写入失败：${written.error}`)
+			return { hasReference: false, referenceCount: refs.length }
+		}
+		return { hasReference: true, referenceCount: refs.length }
+	}
+
+	/**
+	 * 【P4】读起始代码（学生可见）：任务文件里记录的 starterFiles 列表 → 工作区正文。
+	 *
+	 * 缺陷代码模式没有指导书，实验要求写在注释里；这里只读起始文件，不读参考代码。
+	 * 文件被学生删掉/改名读不到时跳过（warn），不阻断出题。
+	 */
+	private readStarterCodeFiles(sourceRoot: string): { name: string; content: string }[] {
+		const files: { name: string; content: string }[] = []
+		try {
+			const taskFile = readExperimentTaskFile(sourceRoot)
+			const names = taskFile?.starterFiles ?? []
+			for (const name of names.slice(0, 8)) {
+				const target = path.join(sourceRoot, path.basename(name))
+				try {
+					files.push({ name: path.basename(name), content: fs.readFileSync(target, "utf8") })
+				} catch (error) {
+					Logger.warn(
+						"[AssignmentManager] 读取起始代码失败，出题时跳过：" +
+							name +
+							"（" +
+							(error instanceof Error ? error.message : String(error)) +
+							"）",
+					)
+				}
+			}
+		} catch (error) {
+			Logger.warn("[AssignmentManager] 读取起始代码列表失败，出题时不使用注释反推任务", error as Error)
+		}
+		return files
+	}
+
+	/**
+	 * 【P4】取教师参考代码正文（仅模型可见）：缓存优先，缺失时即时拉一次。
+	 *
+	 * 缓存缺失的常见场景：开始实验时后端不可用（此时只有 warning），或学生换了机器。
+	 * 全失败返回 undefined（出题侧据此整段省略），不抛错。
+	 */
+	private async loadReferenceFilesForQuestions(
+		assignmentId: string,
+	): Promise<{ name: string; content: string }[] | undefined> {
+		try {
+			const cached = readReferenceCache(this.storageRoot, assignmentId)
+			if (cached && cached.files.length > 0) {
+				return cached.files.map((file) => ({ name: file.name, content: file.content }))
+			}
+		} catch (error) {
+			Logger.warn("[AssignmentManager] 读取参考代码缓存失败，尝试即时拉取", error as Error)
+		}
+
+		const refs = await this.fetchReferenceAttachments(assignmentId)
+		if (refs.length === 0) return undefined
+		const files: { name: string; content: string }[] = []
+		for (const ref of refs) {
+			const fetched = await this.fetchAttachmentText(assignmentId, ref.id, { maxChars: 200_000 })
+			if (fetched.ok) {
+				files.push({ name: ref.original_name, content: fetched.text })
+			} else {
+				Logger.warn("[AssignmentManager] 即时读取参考代码失败：" + ref.original_name + "（" + fetched.error + "）")
+			}
+		}
+		if (files.length === 0) {
+			Logger.warn("[AssignmentManager] 参考代码全部读取失败，本次出题不使用参考代码")
+			return undefined
+		}
+		// 顺手补一次缓存：下次答疑/出题就不用再拉
+		const written = writeReferenceCache({ storageRoot: this.storageRoot, assignmentId, files })
+		if (!written.ok) Logger.warn("[AssignmentManager] 参考代码回填缓存失败：" + written.error)
+		return files
 	}
 
 	/**
@@ -1165,10 +1379,133 @@ export class AssignmentManager {
 				descriptionChars: (assignment.description ?? "").length,
 				codeEditCount: logEvents.codeEdit,
 			}
-			// ④' 出题：优先 LLM，失败/不可用自动降级为模板题（Q-8：绝不阻断提交）
+			// ④'' 指导书正文：v2 的出题主材料。教师常把指导书放附件（md/docx/pdf），
+			// description 只是一句简介；两者都拿不到时降级为空正文，绝不阻断提交。
+			let guide: GuideMaterial = { text: "", source: "none", truncated: false, warnings: [] }
+			try {
+				guide = await loadGuideText({
+					assignment: {
+						id: assignment.id,
+						description: assignment.description,
+						attachments: assignment.attachments,
+					},
+					fetchAttachmentText: (a, f) => this.fetchAttachmentText(a, f),
+				})
+				if (guide.warnings.length > 0) {
+					Logger.warn(`[AssignmentManager] 指导书装配告警：${guide.warnings.join("；")}`)
+				}
+			} catch (error) {
+				// 理论上 loadGuideText 不抛；这里再兜一层，避免未来改动把提交链路带崩
+				Logger.warn("[AssignmentManager] 读取指导书失败，出题退回仅用任务描述", error as Error)
+			}
+			const guideText = guide.text
+			const guideSource = guide.source
+			Logger.log(`[AssignmentManager] 出题指导书：来源=${guideSource} 字数=${guideText.length}`)
+
+			// ④''' 出题材料装配（v2 §5–§6）：指导书 → 任务解析 → 教材召回 → 对话/薄弱点。
+			// 每一步都可失败降级：材料只影响题目质量，任何一步挂了都只是「少一类材料」，
+			// 绝不能让出题或提交失败（Q-8）。
 			// 模型与 API Key 直接取 Cline 自带设置（actModeApiProvider / actModeApiModelId），
-			// 学生平时聊天能用的配置就是出题能用的配置，无需另填 key。
+			// 学生平时聊天能用的配置就是出题能用的配置，无需另填 key；任务解析也复用它。
 			const questionLLM = this.createQuestionLLMCaller()
+
+			let guideTasks: GuideTask[] = []
+			try {
+				const guidePlan = await planGuideTasks(guideText, { callLLM: questionLLM?.complete })
+				guideTasks = guidePlan.tasks
+				Logger.log(
+					`[AssignmentManager] 指导书任务解析：来源=${guidePlan.source} 任务数=${guideTasks.length}` +
+						`${guidePlan.reason ? ` 原因=${guidePlan.reason}` : ""}`,
+				)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 指导书任务解析失败，出题退回旧策略", error as Error)
+			}
+
+			// ④''''' 缺陷代码模式：没有指导书正文时，说明实验要求写在起始代码的注释里（设计 §8.2）。
+			// 只读起始代码（学生可见）；教师参考代码不参与任务解析，否则标答会被写成「任务」泄露给学生。
+			// 解析失败/没有起始代码都只是「没有任务」，出题退回旧策略，绝不阻断提交。
+			if (guideTasks.length === 0 && guideText.trim().length === 0) {
+				const starterCodeFiles = this.readStarterCodeFiles(sourceRoot)
+				if (starterCodeFiles.length > 0) {
+					try {
+						const codePlan = await planGuideTasksFromCode({
+							codeFiles: starterCodeFiles,
+							callLLM: questionLLM?.complete,
+						})
+						guideTasks = codePlan.tasks
+						Logger.log(
+							"[AssignmentManager] 起始代码任务反推：来源=" +
+								codePlan.source +
+								" 任务数=" +
+								guideTasks.length +
+								(codePlan.reason ? " 原因=" + codePlan.reason : ""),
+						)
+					} catch (error) {
+						Logger.warn("[AssignmentManager] 起始代码任务反推失败，出题退回旧策略", error as Error)
+					}
+				}
+			}
+
+			let textbook: TextbookMaterial[] = []
+			let textbookQueryCount = 0
+			try {
+				const queries = buildTextbookQueries(guideTasks)
+				textbookQueryCount = queries.length
+				if (queries.length > 0) {
+					// 必须取 chunk 全文：wiki search 只回 200 字 snippet，用它出题只能问很浅的东西
+					const chunks = await recallTextbookChunks(queries, { apiBase: this.apiBase })
+					textbook = chunks.map((chunk) => ({
+						title: chunk.title,
+						text: chunk.text,
+						sourceChunkId: chunk.chunkId,
+					}))
+				}
+				Logger.log(`[AssignmentManager] 教材召回：query=${textbookQueryCount} 片段=${textbook.length}`)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 教材召回失败，本次出题不使用教材片段", error as Error)
+			}
+
+			// ④'''''' 教师参考代码（仅模型可见）：优先读全局缓存，缺失时按需即时拉一次（设计 §8.1）。
+			// 取不到只是少一类出题材料（面板 warning），不让提交失败。
+			let referenceFiles: { name: string; content: string }[] | undefined
+			try {
+				referenceFiles = await this.loadReferenceFilesForQuestions(assignment.id)
+			} catch (error) {
+				Logger.warn("[AssignmentManager] 读取教师参考代码失败，本次出题不使用参考代码", error as Error)
+			}
+
+			// 对话摘要与薄弱点都来自日志切片（已脱敏），装配失败也只是少一类材料
+			const materials = assembleQuestionMaterials({
+				guide,
+				textbook,
+				logBuffer: log.buffer,
+				runTraces,
+				codeFiles: codeFiles.map((file) => ({ relPath: file.relPath, content: file.buffer.toString("utf8") })),
+				referenceFiles,
+			})
+			if (materials.meta.warnings.length > 0) {
+				Logger.warn(`[AssignmentManager] 出题材料告警：${materials.meta.warnings.join("；")}`)
+			}
+
+			// 题数计划：有任务时按任务复杂度分配（总上限 30），没有任务时由生成器退回旧策略
+			const questionPlan: QuestionPlan = planQuestionCounts({
+				tasks: guideTasks,
+				signals,
+				codeFiles: codeFiles.length,
+				runTraces,
+				weakness: {
+					failedCommands: materials.weakness.failedCommands.length,
+					errorHints: materials.weakness.errorHints.length,
+				},
+				questionHints: materials.dialogue.questionHints,
+				policy: { maxTotal: DEFAULT_MAX_TOTAL_QUESTIONS },
+			})
+			Logger.log(
+				`[AssignmentManager] 题数计划：总=${questionPlan.total} 任务题=[${questionPlan.taskCounts.join(",")}]` +
+					` 代码题=${questionPlan.codeCount}`,
+			)
+
+			// ④' 出题：优先 LLM，失败/不可用自动降级为模板题（Q-8：绝不阻断提交）
 			const generated = await generateThinkingQuestions(
 				{
 					signals,
@@ -1179,6 +1516,13 @@ export class AssignmentManager {
 					})),
 					runTraces,
 					logLineCount: log.lineCount,
+					guideText,
+					tasks: guideTasks,
+					textbook: materials.textbook,
+					reference: materials.reference,
+					dialogue: materials.dialogue,
+					weakness: materials.weakness,
+					plan: questionPlan,
 					policy: this.readThinkingQuestionPolicy(),
 				},
 				{ callLLM: questionLLM?.complete },
@@ -1204,6 +1548,7 @@ export class AssignmentManager {
 				redactionHits,
 				llmProvider: questionLLM?.provider,
 				llmModel: questionLLM?.model,
+				questionPlan,
 			}
 
 			// ⑤ 开面板
@@ -1213,7 +1558,7 @@ export class AssignmentManager {
 				postMessage({ command: "prepareSubmission", success: false, error: msg })
 				return
 			}
-			const payload: ThinkingQuestionsPayload = {
+			const payload = buildThinkingQuestionsPayload({
 				assignmentId,
 				assignmentTitle: assignment.title,
 				assignmentDescription: assignment.description,
@@ -1225,13 +1570,19 @@ export class AssignmentManager {
 				generatedBy: generated.generatedBy,
 				questionWarning: generated.warning,
 				questionCountReason: generated.decision.reason,
+				guideSource,
+				guideChars: guideText.length,
+				guideTaskCount: guideTasks.length,
+				textbookCount: materials.textbook.length,
+				// 指导书里若写了「自拟题不少于 N 道」，转成非阻断提示（不满足也能提交）
+				customQuestionHint: parseCustomQuestionHint(guideText, guideTasks.length),
 				submittedAt,
 				redactionHits,
 				unsavedFiles,
 				llmProvider: questionLLM?.provider,
 				llmModel: questionLLM?.model,
-			}
-			this.panelOpener(payload, (answers) => this.confirmSubmission(answers))
+			})
+			this.panelOpener(payload, (answers, customQuestions) => this.confirmSubmission(answers, customQuestions))
 
 			vscode.window.showInformationMessage(
 				`📦 已收集 ${codeFiles.length} 个代码文件、${log.lineCount} 行日志` +
@@ -1254,6 +1605,11 @@ export class AssignmentManager {
 					generatedBy: generated.generatedBy,
 					warning: generated.warning,
 					questionCountReason: generated.decision.reason,
+					guideSource,
+					guideChars: guideText.length,
+					guideTaskCount: guideTasks.length,
+					textbookCount: materials.textbook.length,
+					textbookQueryCount,
 					llmProvider: questionLLM?.provider,
 					llmModel: questionLLM?.model,
 					redactionHits,
@@ -1274,11 +1630,19 @@ export class AssignmentManager {
 	 * 一次性 multipart 上传：meta（含题目与答案）+ 日志原文 + 代码文件。
 	 * 失败不清理待提交内容，学生可以直接重试（idempotency_key 保证重试不会重复入库）。
 	 */
-	public async confirmSubmission(answers: BundleAnswer[]): Promise<ThinkingConfirmResult> {
+	public async confirmSubmission(
+		answers: BundleAnswer[],
+		customQuestions: BundleCustomQuestion[] = [],
+	): Promise<ThinkingConfirmResult> {
 		const pending = this.pendingSubmission
 		if (!pending) return { success: false, error: "提交上下文已失效，请回到任务列表重新点击上传" }
 		if (this.uploadInFlight) return { success: false, error: "正在上传，请稍候…" }
 		if (!Array.isArray(answers) || answers.length === 0) return { success: false, error: "请先完成所有思考题" }
+		// 上传侧只做最后一道防线：调用方（面板/IPC）可能已经清洗过，
+		// 但这里必须保证「进 meta 的自拟题一定合法」，否则服务端 400 会让学生重答系统题。
+		const custom = normalizeCustomQuestions(customQuestions)
+		if (custom.error) return { success: false, error: custom.error }
+		const customList = custom.items
 
 		this.uploadInFlight = true
 		try {
@@ -1296,6 +1660,7 @@ export class AssignmentManager {
 				clientVersion: this.getClientVersion(),
 				idempotencyKey: pending.idempotencyKey,
 				unsavedFiles: pending.unsavedFiles,
+				customQuestions: customList,
 			})
 
 			const response = await postBundle({
@@ -1338,7 +1703,8 @@ export class AssignmentManager {
 			const aiDependencyPercent = Math.round((result.metrics?.ai_dependency ?? 0) * 100)
 			vscode.window.showInformationMessage(
 				`✅ 实验「${pending.assignment.title}」提交成功（第 ${result.revision} 版）` +
-					`｜AI 依赖度 ${aiDependencyPercent}%｜代码文件 ${result.stored?.code_count ?? pending.codeFiles.length} 个`,
+					`｜AI 依赖度 ${aiDependencyPercent}%｜代码文件 ${result.stored?.code_count ?? pending.codeFiles.length} 个` +
+					(customList.length > 0 ? `｜自拟思考题 ${customList.length} 道` : ""),
 			)
 			Logger.log(`[AssignmentManager] 提交包上传成功 submission_id=${result.submission_id} revision=${result.revision}`)
 			return { success: true, data: result }

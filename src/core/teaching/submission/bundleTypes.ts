@@ -36,12 +36,26 @@ export const BUNDLE_LIMITS = {
 	maxCodeFiles: 20,
 	maxCodeFileBytes: 1024 * 1024,
 	maxTotalBytes: 25 * 1024 * 1024,
-	maxQuestions: 5,
+	/** 系统思考题上限（v2 裁定 30：6 任务 4×6+3=27，7 任务理论 31 → 夹到 30） */
+	maxQuestions: 30,
 	minQuestions: 3,
+	/**
+	 * 自拟思考题上限（v2 裁定 35）：与系统题分开计数 —— 系统题是「教师要通过它判断理解」，
+	 * 自拟题是「学生自己觉得该问什么」，两者动机不同，共用一个上限会让系统题压掉自拟题。
+	 */
+	maxCustomQuestions: 35,
+	maxCustomQuestionChars: 500,
+	maxCustomAnswerChars: 2000,
 } as const
 
 export type QuestionDifficulty = "easy" | "medium" | "hard"
 export type QuestionSource = "llm" | "template"
+/**
+ * 题目主要依据哪类材料（v2 新增，教师端按此解释「为什么问这个」）。
+ * reference = 教师参考代码（仅模型可见）：P4 用于「学生实现 vs 标答差距」类题目。
+ * 报告端对未知 basis 必须原样忽略（不崩、不隐藏题目）。
+ */
+export type QuestionBasis = "guide" | "textbook" | "code" | "log" | "reference"
 
 /** 思考题（seq 从 1 开始，答案按 seq 对齐） */
 export interface BundleQuestion {
@@ -52,6 +66,22 @@ export interface BundleQuestion {
 	difficulty?: QuestionDifficulty
 	hint?: string
 	source?: QuestionSource
+	/** 对应实验任务的序号（1-based）；"code" 表示代码/日志类薄弱点题 */
+	task?: number | "code"
+	/** 该题考察的概念点（如 ["type()", "动态类型"]） */
+	concepts?: string[]
+	/** 材料依据，教师端用来分组与解释 */
+	basis?: QuestionBasis
+}
+
+/**
+ * 自拟思考题（学生自己出题 + 自己作答，v2 新增）。
+ * seq 由面板/上传侧按数组顺序补 1..N，服务端入库时再按 seq 排序展示。
+ */
+export interface BundleCustomQuestion {
+	seq?: number
+	question: string
+	answer: string
 }
 
 /** 学生对某道题的回答 */
@@ -101,6 +131,11 @@ export interface BundleMeta {
 	idempotency_key?: string
 	/** 提交时还没保存到磁盘的文件（BN-16：只有编辑器缓冲区里有内容） */
 	unsaved_files?: string[]
+	/**
+	 * 自拟思考题（v2）。可选字段：旧服务端不认也照常入库系统题，
+	 * 因此不要把它设成必填，否则旧服务端会 400。
+	 */
+	custom_questions?: BundleCustomQuestion[]
 }
 
 /** 服务端 201 返回体 */
@@ -148,6 +183,19 @@ export interface ThinkingQuestionsPayload {
 	questionWarning?: string
 	/** 题数决策依据（例如「按材料计分 3 分算出 4 题」） */
 	questionCountReason?: string
+	/** 指导书正文来源（description/attachment/mixed/none），面板据此提示「未取到指导书」 */
+	guideSource?: string
+	/** 指导书正文字数 */
+	guideChars?: number
+	/** 从指导书解析出的实验任务数（0 表示解析失败、退回旧策略） */
+	guideTaskCount?: number
+	/** 教材召回片段数 */
+	textbookCount?: number
+	/**
+	 * 自拟题建议条数的非阻断提示（指导书写「自拟题不少于 N 道」时才有）。
+	 * 单独一个字段而不是面板自己解析指导书：指导书正文不进面板，面板只拿结论。
+	 */
+	customQuestionHint?: string
 	submittedAt: string
 	/** 已打码的敏感信息处数（BN-11） */
 	redactionHits?: number

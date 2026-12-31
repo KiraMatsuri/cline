@@ -17,10 +17,16 @@
  */
 
 import * as vscode from "vscode"
-import type { BundleAnswer, ThinkingConfirmResult, ThinkingQuestionsPayload } from "@/core/teaching/submission/bundleTypes"
+import type {
+	BundleAnswer,
+	BundleCustomQuestion,
+	ThinkingConfirmResult,
+	ThinkingQuestionsPayload,
+} from "@/core/teaching/submission/bundleTypes"
+import { normalizeCustomQuestions } from "@/core/teaching/submission/customQuestions"
 import { Logger } from "@/shared/services/Logger"
 
-type ConfirmHandler = (answers: BundleAnswer[]) => Promise<ThinkingConfirmResult>
+type ConfirmHandler = (answers: BundleAnswer[], customQuestions: BundleCustomQuestion[]) => Promise<ThinkingConfirmResult>
 
 export class ThinkingQuestionsPanelProvider {
 	static readonly viewId = "clineThinkingQuestionsPanel"
@@ -111,9 +117,19 @@ export class ThinkingQuestionsPanelProvider {
 						post({ command: "confirmAnswers", success: false, error: normalized })
 						return
 					}
+					// 自拟题不要求作答（学生可以只出题），所以清洗失败只是「少几道题」，
+					// 只有条数超上限这种绕不过去的情况才回 error：此时面板必须保留草稿。
+					const custom = normalizeCustomQuestions(msg.customQuestions)
+					if (custom.error) {
+						post({ command: "confirmAnswers", success: false, error: custom.error })
+						return
+					}
+					if (custom.warnings.length > 0) {
+						Logger.warn(`[ThinkingQuestionsPanelProvider] 自拟思考题清洗告警：${custom.warnings.join("；")}`)
+					}
 					// 面板先进入「上传中」状态，避免学生连点导致重复提交
 					post({ command: "confirmAnswers", success: false, error: "", uploading: true })
-					const result = await this._onConfirm(normalized)
+					const result = await this._onConfirm(normalized, custom.items)
 					if (result.success) {
 						Logger.log("[ThinkingQuestionsPanelProvider] 思考题答案已随提交包上传")
 						post({ command: "confirmAnswers", success: true, data: result.data })
